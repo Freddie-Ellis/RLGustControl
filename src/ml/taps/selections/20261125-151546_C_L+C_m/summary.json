@@ -1,0 +1,40 @@
+{
+  "targets": [
+    "C_L",
+    "C_m"
+  ],
+  "known": [
+    "deflection_wingtip_r_deg",
+    "deflection_wingtip_l_deg",
+    "deflection_le_flap_r_deg",
+    "deflection_le_flap_l_deg",
+    "deflection_obte_flap_r_deg",
+    "deflection_obte_flap_l_deg",
+    "deflection_ibte_flap_r_deg",
+    "deflection_ibte_flap_l_deg",
+    "deflection_upr_splitter_flap_r_deg",
+    "deflection_upr_splitter_flap_l_deg",
+    "deflection_lwr_splitter_flap_r_deg",
+    "deflection_lwr_splitter_flap_l_deg"
+  ],
+  "n_runs": 153,
+  "n_candidates": 6366,
+  "groups": {
+    "LEV": 20,
+    "greedy": 16,
+    "uniform": 12
+  },
+  "folds": 5,
+  "cross_validated_rms_error_over_std": {
+    "C_L": {
+      "after_LEV_20_taps": 0.26469787609217876,
+      "after_greedy_36_taps": 0.11343955694958834,
+      "after_uniform_48_taps": 0.11606142024423464
+    },
+    "C_m": {
+      "after_LEV_20_taps": 0.42184936205245205,
+      "after_greedy_36_taps": 0.31150212161241314,
+      "after_uniform_48_taps": 0.3080873504083697
+    }
+  }
+}

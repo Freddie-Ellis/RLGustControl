@@ -7,9 +7,8 @@
  * Serial Monitor: 115200 baud, any line ending
  *   h        home the actuator. Optional straight after power-up (the
  *            actuator is then assumed to be at the bottom stop, 25 deg).
- *            After a restart (noise, USB, opening the monitor) the position
- *            is recovered from RAM if it survived intact; if not, or after a
- *            fault, the board refuses to move until it has homed.
+ *            REQUIRED after any restart (crash, noise, USB, opening the
+ *            monitor) or fault: the board refuses to move until it has homed.
  *   <number> go to that angle in degrees, e.g.  12.5   -5   0   -9.68
  *   p        print current position
  *   j <n>    jog n encoder pulses (+ extends, - retracts), for calibration
@@ -105,10 +104,7 @@ const uint8_t  SWEEP_MAX_STEPS    = 40;
 // ------------------------------------------------------------------
 // Encoder state (shared with ISR)
 // ------------------------------------------------------------------
-// Position in pulses (0 = home). Kept in .noinit RAM, with a check copy, so it
-// survives a restart (noise, USB, opening the monitor). Zeroed on power-up.
-volatile int32_t  pulseCount  __attribute__((section(".noinit")));
-volatile uint32_t pulseCheck  __attribute__((section(".noinit")));   // = ~pulseCount
+volatile int32_t  pulseCount  = 0;   // position in pulses (0 = home)
 volatile uint32_t pulseTotal  = 0;   // all accepted pulses
 volatile uint32_t lastPulseUs = 0;   // time of last accepted pulse
 volatile int8_t   countDir    = 0;   // +1 extend, -1 retract, 0 = ignore
@@ -116,9 +112,9 @@ volatile uint32_t rawEdges    = 0;   // every rising edge, no debounce (for 't')
 
 uint32_t stallRefUs = 0;             // stall timer start, separate from debounce
 bool     homed      = false;
-// True after a cold power-up, when the actuator is assumed to be at the bottom
-// stop (or after a restart that recovered that state). A fault clears it, and
-// then moves need 'h' first.
+// True only after a cold power-up, when the actuator is assumed to be at the
+// bottom stop. A restart (crash, noise, USB, opening the monitor) or a fault
+// leaves it false, and then moves need 'h' first.
 bool     positionAssumed = false;
 int8_t   motorDir   = 0;
 
@@ -187,26 +183,14 @@ void paintStack() {
   while (p < top) *p++ = STACK_PAINT;
 }
 
-// homed / positionAssumed are mirrored here so a restart can recover them.
-const uint8_t POS_UNKNOWN = 0x3C, POS_ASSUMED = 0x5A, POS_HOMED = 0xA5;
-uint8_t  savedPos      __attribute__((section(".noinit")));
-uint8_t  savedPosCheck __attribute__((section(".noinit")));   // = ~savedPos
-
-void savePosState() {
-  savedPos = homed ? POS_HOMED : (positionAssumed ? POS_ASSUMED : POS_UNKNOWN);
-  savedPosCheck = (uint8_t)~savedPos;
-}
-
 void setHomed() {
   homed = true;
-  savePosState();
 }
 
 // Position no longer trustworthy until the next successful home.
 void positionLost() {
   homed = false;
   positionAssumed = false;
-  savePosState();
 }
 
 bool positionKnown() {
@@ -229,8 +213,6 @@ void onPulse() {
   lastPulseUs = now;
   if (countDir > 0)      { pulseCount++; pulseTotal++; }
   else if (countDir < 0) { pulseCount--; pulseTotal++; }
-  else return;
-  pulseCheck = ~(uint32_t)pulseCount;
 }
 
 int32_t getCount() {
@@ -240,7 +222,7 @@ uint32_t getTotal() {
   noInterrupts(); uint32_t t = pulseTotal; interrupts(); return t;
 }
 void setCount(int32_t v) {
-  noInterrupts(); pulseCount = v; pulseCheck = ~(uint32_t)v; interrupts();
+  noInterrupts(); pulseCount = v; interrupts();
 }
 void resetStallTimer() {
   stallRefUs = micros();
@@ -645,13 +627,53 @@ void goToAngle(float theta) {
 //   s <hold_s> <a1>,<a2>,...                  e.g.  s 5 0,2,4,6   (same hold)
 // Goes to each angle in turn and holds it, timed from when it settles. Every
 // step is checked before anything moves. Sending anything stops the sweep;
-// so does a fault.
+// so does a fault. A restart (crash) ends the sweep.
 // ==================================================================
+struct SweepState {
+  uint8_t  n;          // number of steps
+  float    angles[SWEEP_MAX_STEPS];
+  float    holds[SWEEP_MAX_STEPS];
+};
+SweepState sweep;      // global rather than on the stack
+
 bool validHold(float h) { return h >= 0.0f && h <= 3600.0f; }
 
 void sweepUsage() {
   Serial.println(F("[SWEEP] Use: s <angle>:<hold_s>,...  e.g.  s 0:5,2:5,4:10"));
   Serial.println(F("        or:  s <hold_s> <a1>,<a2>,...  e.g.  s 5 0,2,4"));
+}
+
+// Run the parsed sweep.
+void executeSweep() {
+  stopRequested = false;
+  uint8_t n = sweep.n;
+  for (uint8_t i = 0; i < n; i++) {
+    Serial.print(F("[SWEEP] Step "));
+    Serial.print(i + 1);
+    Serial.print('/');
+    Serial.print(n);
+    Serial.print(F(": "));
+    Serial.print(sweep.angles[i], 2);
+    Serial.print(F(" deg, hold "));
+    Serial.print(sweep.holds[i], 1);
+    Serial.println(F(" s"));
+    where = W_SWEEP_MOVE;
+    goToAngle(sweep.angles[i]);
+    if (stopRequested) break;
+
+    printAoA(F("HOLD_START"));
+    uint32_t holdMs = (uint32_t)(sweep.holds[i] * 1000.0f);
+    uint32_t t0 = millis();
+    where = W_SWEEP_HOLD;
+    while (millis() - t0 < holdMs) {
+      if (abortRequested()) break;
+    }
+    if (stopRequested) break;
+    printAoA(F("HOLD_END"));
+  }
+
+  Serial.println(stopRequested ? F("[SWEEP] Stopped early.") : F("[SWEEP] Done."));
+  stopRequested = false;
 }
 
 void runSweep(char *args) {
@@ -664,8 +686,8 @@ void runSweep(char *args) {
     if (p == args || !validHold(sameHold)) { sweepUsage(); return; }
   }
 
-  float angles[SWEEP_MAX_STEPS];
-  float holds[SWEEP_MAX_STEPS];
+  float *angles = sweep.angles;
+  float *holds = sweep.holds;
   uint8_t n = 0;
   while (true) {
     while (*p == ' ' || *p == ',' || *p == ';' || *p == '\t') p++;
@@ -725,34 +747,8 @@ void runSweep(char *args) {
   Serial.print(n);
   Serial.println(F(" steps. Send anything to stop."));
 
-  stopRequested = false;
-  for (uint8_t i = 0; i < n; i++) {
-    Serial.print(F("[SWEEP] Step "));
-    Serial.print(i + 1);
-    Serial.print('/');
-    Serial.print(n);
-    Serial.print(F(": "));
-    Serial.print(angles[i], 2);
-    Serial.print(F(" deg, hold "));
-    Serial.print(holds[i], 1);
-    Serial.println(F(" s"));
-    where = W_SWEEP_MOVE;
-    goToAngle(angles[i]);
-    if (stopRequested) break;
-
-    printAoA(F("HOLD_START"));
-    uint32_t holdMs = (uint32_t)(holds[i] * 1000.0f);
-    uint32_t t0 = millis();
-    where = W_SWEEP_HOLD;
-    while (millis() - t0 < holdMs) {
-      if (abortRequested()) break;
-    }
-    if (stopRequested) break;
-    printAoA(F("HOLD_END"));
-  }
-
-  Serial.println(stopRequested ? F("[SWEEP] Stopped early.") : F("[SWEEP] Done."));
-  stopRequested = false;
+  sweep.n = n;
+  executeSweep();
 }
 
 // ==================================================================
@@ -864,26 +860,9 @@ void setup() {
                     (flagsValid && (resetFlags & (_BV(BORF) | _BV(EXTRF) | _BV(WDRF)))));
   bootMagic = BOOT_MAGIC;
 
-  // After a restart, take back the count and homed state if they survived intact.
-  // The relays drop out during the restart, so only a pulse or two of coast is missed.
-  bool recovered = false;
-  if (restarted) {
-    int32_t c = pulseCount;
-    bool countOk = pulseCheck == ~(uint32_t)c &&
-                   c >= -OVERTRAVEL_PULSES && c <= MAX_PULSES + OVERTRAVEL_PULSES;
-    bool stateOk = savedPosCheck == (uint8_t)~savedPos &&
-                   (savedPos == POS_HOMED || savedPos == POS_ASSUMED);
-    recovered = countOk && stateOk;
-    if (recovered) {
-      homed = (savedPos == POS_HOMED);
-      positionAssumed = (savedPos == POS_ASSUMED);
-    }
-  } else {
-    positionAssumed = true;   // power-up: assume the bottom stop
-  }
-  if (!recovered && restarted) setCount(0);
-  if (!restarted) setCount(0);
-  savePosState();
+  // Power-up: assume the bottom stop. After a restart the position is unknown
+  // until 'h'.
+  positionAssumed = !restarted;
 
   // Drive relay pins HIGH (off) BEFORE making them outputs: no boot click
   digitalWrite(RELAY_EXT_PIN, RELAY_OFF);
@@ -917,17 +896,7 @@ void setup() {
     Serial.print(F("!! Least free RAM before restart: "));
     Serial.print(prevLeastFree);
     Serial.println(F(" bytes (near 0 = ran out of memory)"));
-    if (recovered) {
-      Serial.print(F("!! Position recovered: count="));
-      Serial.print(getCount());
-      Serial.print(F(" ("));
-      Serial.print(pulsesToAngle(getCount()), 2);
-      Serial.print(F(" deg)"));
-      Serial.println(homed ? F(", homed") : F(", not homed"));
-      Serial.println(F("!! Any sweep that was running has stopped: send the rest again."));
-    } else {
-      Serial.println(F("!! Position unknown: send 'h' before moving."));
-    }
+    Serial.println(F("!! Position unknown: send 'h' before moving."));
   } else {
     Serial.print(F("Power-up: position assumed at the bottom stop ("));
     Serial.print(ANGLE_MAX_DEG, 2);

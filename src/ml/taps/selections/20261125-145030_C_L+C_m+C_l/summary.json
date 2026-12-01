@@ -1,0 +1,46 @@
+{
+  "targets": [
+    "C_L",
+    "C_m",
+    "C_l"
+  ],
+  "known": [
+    "deflection_wingtip_r_deg",
+    "deflection_wingtip_l_deg",
+    "deflection_le_flap_r_deg",
+    "deflection_le_flap_l_deg",
+    "deflection_obte_flap_r_deg",
+    "deflection_obte_flap_l_deg",
+    "deflection_ibte_flap_r_deg",
+    "deflection_ibte_flap_l_deg",
+    "deflection_upr_splitter_flap_r_deg",
+    "deflection_upr_splitter_flap_l_deg",
+    "deflection_lwr_splitter_flap_r_deg",
+    "deflection_lwr_splitter_flap_l_deg"
+  ],
+  "n_runs": 153,
+  "n_candidates": 6366,
+  "groups": {
+    "LEV": 20,
+    "greedy": 16,
+    "uniform": 12
+  },
+  "folds": 5,
+  "cross_validated_rms_error_over_std": {
+    "C_L": {
+      "after_LEV_20_taps": 0.26678123729678543,
+      "after_greedy_36_taps": 0.0934507482999106,
+      "after_uniform_48_taps": 0.09718114313686609
+    },
+    "C_m": {
+      "after_LEV_20_taps": 0.421719146585295,
+      "after_greedy_36_taps": 0.28860136186926527,
+      "after_uniform_48_taps": 0.2838505004592778
+    },
+    "C_l": {
+      "after_LEV_20_taps": 0.427574889579073,
+      "after_greedy_36_taps": 0.310796355774247,
+      "after_uniform_48_taps": 0.2993516688876063
+    }
+  }
+}

@@ -248,6 +248,7 @@ dependencies = [
     { name = "polars", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pydantic", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pyqtgraph", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "pyserial", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pyside6", marker = "sys_platform == 'win32'" },
     { name = "pyvista", marker = "sys_platform == 'win32'" },
     { name = "pyvistaqt", marker = "sys_platform == 'win32'" },
@@ -267,6 +268,7 @@ requires-dist = [
     { name = "polars", specifier = ">=1.44.2" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "pyqtgraph", specifier = ">=0.14.0" },
+    { name = "pyserial", specifier = ">=3.5" },
     { name = "pyside6", marker = "sys_platform == 'win32'", specifier = ">=6.11.2" },
     { name = "pyvista", marker = "sys_platform == 'win32'", specifier = ">=0.49.2" },
     { name = "pyvistaqt", marker = "sys_platform == 'win32'", specifier = ">=0.14.1" },
@@ -855,6 +857,15 @@ dependencies = [
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/32/36/4c242f81fdcbfa4fb62a5645f6af79191f4097a0577bd5460c24f19cc4ef/pyqtgraph-0.14.0-py3-none-any.whl", hash = "sha256:7abb7c3e17362add64f8711b474dffac5e7b0e9245abdf992e9a44119b7aa4f5", size = 1924755, upload-time = "2025-11-16T19:43:22.251Z" },
+]
+
+[[package]]
+name = "pyserial"
+version = "3.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
 ]
 
 [[package]]

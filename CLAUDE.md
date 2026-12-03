@@ -14,6 +14,7 @@ RL is SAC only, with one policy (`SquashedGaussianPolicy` in `src/ml/policy.py`)
 - `ruststuff` is installed from the wheel in `ruststuff/target/wheels/`, so rebuild the wheel after changing Rust code.
 - `src/cfd/` is the CFD pipeline (geometry, meshing, solving on Iridis), with `postpro/` for downloaded runs and `paraview_scripts/` (run with pvpython/pvbatch, not the venv). `hpc/` holds the Iridis job scripts. `src/data/cfd.py` extracts CFD results to Parquet. See `docs/cfd.md`.
 - Wing and rig numbers live in `CONFIG.rig` (`src/config.py`).
+- `src/hw/tunnel/` is the wind tunnel test: run plan, actuator schedules, devices (alpha stand, PCB, DAQ) and the open-loop recorder; the UI tab is `src/ui/tabs/tunnel_tab.py` and the readers are in `src/data/tunnel.py`. The day folder layout is in `src/hw/tunnel/day.py`.
 
 ## Libraries
 Use these, and don't substitute alternatives:

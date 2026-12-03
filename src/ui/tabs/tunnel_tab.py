@@ -1,0 +1,424 @@
+"""Wind tunnel test: run the open-loop recorder (src/hw/tunnel/recorder.py) and see everything live.
+
+Top: the devices (mock, or a serial port) and Start / Stop recording. Recording runs all day; runs are played on top.
+Left: the day's Run matrix with what has been recorded, the run's on-the-day inputs, the run controls (Start run,
+Pause, Resume, Next, Abort, NEUTRAL, which Esc also triggers) and the stand's manual controls; then the state of the
+run and of every device.
+Right: the last 30 s live: alpha (measured, target, and the steady windows shaded), the surface commands, two loads,
+and the mean tap pressure with q. Bottom: the recorder's messages and the stand's own output.
+
+Only display and launching here: the recorder holds the logic.
+"""
+
+import math
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from qtpy.QtCore import Qt, QTimer
+from qtpy.QtGui import QColor, QKeySequence, QShortcut
+from qtpy.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.config import CONFIG
+from src.data.tunnel import meta
+from src.hw.tunnel import schedule
+from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.devices import serial_ports
+from src.hw.tunnel.plan import load_run_matrix
+from src.hw.tunnel.recorder import Recorder, RunInputs, Snapshot
+from src.ui.plotting import series_pen
+
+POLL_MS = 100
+GOOD, BAD, WARN, IDLE = "#4caf50", "#e57373", "#ffb74d", "#9e9e9e"
+STEADY_BRUSH = (80, 200, 120, 60)
+TABLE_COLUMNS = ("Run", "Priority", "Test", "Speed", "Alpha", "Points", "~min", "Recorded")
+MOCK = "mock"
+TEST_COLUMN_PX = 220
+
+
+def _dot(colour: str, text: str) -> str:
+    return f'<span style="color:{colour}">●</span> {text}'
+
+
+class TunnelTab(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.paths = DayPaths()
+        self.recorder: Recorder | None = None
+        self._shown_messages: list[str] = []
+        self._last_run = ""  # the run shown at the last poll, to notice one ending
+
+        # --- top: devices and recording ---
+        self.day = QLineEdit(str(self.paths.root))
+        self.day.editingFinished.connect(self._day_changed)
+        self.stand_port = QComboBox()
+        self.pcb_port = QComboBox()
+        self.daq_port = QComboBox()
+        self._refresh_ports()
+        refresh_ports = QPushButton("↻")
+        refresh_ports.setToolTip("Look for serial ports again")
+        refresh_ports.clicked.connect(self._refresh_ports)
+        self.record_btn = QPushButton("Start recording")
+        self.record_btn.clicked.connect(self._toggle_recording)
+        self.session_label = QLabel(_dot(IDLE, "not recording"))
+        top = QHBoxLayout()
+        for label, widget in (("Day", self.day), ("Stand", self.stand_port), ("PCB", self.pcb_port),
+                              ("DAQ", self.daq_port)):
+            top.addWidget(QLabel(label))
+            top.addWidget(widget, stretch=3 if widget is self.day else 1)
+        top.addWidget(refresh_ports)
+        top.addWidget(self.record_btn)
+        top.addWidget(self.session_label, stretch=2)
+
+        # --- left: plan, inputs, controls, state ---
+        self.table = QTableWidget(0, len(TABLE_COLUMNS))
+        self.table.setHorizontalHeaderLabels(TABLE_COLUMNS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setWordWrap(False)
+        self.table.doubleClicked.connect(lambda _: self._start_run())
+        reload_plan = QPushButton("Reload plan")
+        reload_plan.clicked.connect(self._load_plan)
+        generate = QPushButton("Write missing schedules")
+        generate.setToolTip("Actuator CSVs for runs without one (python -m src.hw.tunnel.schedule)")
+        generate.clicked.connect(self._generate)
+        plan_buttons = QHBoxLayout()
+        plan_buttons.addWidget(reload_plan)
+        plan_buttons.addWidget(generate)
+
+        self.temp = QDoubleSpinBox(minimum=-10, maximum=50, decimals=1, value=20.0, suffix=" °C")
+        self.p_atm = QDoubleSpinBox(minimum=80000, maximum=110000, decimals=0, value=101325, suffix=" Pa")
+        self.notes = QLineEdit()
+        self.notes.setPlaceholderText("anything odd: goes into the run's meta.json")
+        inputs = QFormLayout()
+        inputs.addRow("Air temperature", self.temp)
+        inputs.addRow("Atmospheric pressure", self.p_atm)
+        inputs.addRow("Notes", self.notes)
+
+        self.start_btn = QPushButton("Start run")
+        self.pause_btn = QPushButton("Pause")
+        self.resume_btn = QPushButton("Resume")
+        self.next_btn = QPushButton("Next")
+        self.next_btn.setToolTip("End an operator hold, or skip the current segment")
+        self.abort_btn = QPushButton("Abort run")
+        self.neutral_btn = QPushButton("NEUTRAL (Esc)")
+        self.neutral_btn.setStyleSheet("background:#b71c1c; color:white; font-weight:bold")
+        self.start_btn.clicked.connect(self._start_run)
+        self.pause_btn.clicked.connect(lambda: self._call(lambda r: r.pause()))
+        self.resume_btn.clicked.connect(lambda: self._call(lambda r: r.resume()))
+        self.next_btn.clicked.connect(lambda: self._call(lambda r: r.next_segment()))
+        self.abort_btn.clicked.connect(self._abort)
+        self.neutral_btn.clicked.connect(lambda: self._call(lambda r: r.neutral()))
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=lambda: self._call(lambda r: r.neutral()))
+        controls = QGridLayout()
+        for i, b in enumerate((self.start_btn, self.pause_btn, self.resume_btn, self.next_btn, self.abort_btn)):
+            controls.addWidget(b, 0, i)
+        controls.addWidget(self.neutral_btn, 1, 0, 1, 5)
+
+        self.stand_angle = QDoubleSpinBox(minimum=-10, maximum=25, decimals=2, singleStep=0.5, suffix=" °")
+        stand_go = QPushButton("Stand to")
+        stand_go.clicked.connect(lambda: self._call(lambda r: r.stand_to(self.stand_angle.value())))
+        stand_home = QPushButton("Home stand")
+        stand_home.clicked.connect(lambda: self._call(lambda r: r.home_stand()))
+        stand_row = QHBoxLayout()
+        stand_row.addWidget(stand_go)
+        stand_row.addWidget(self.stand_angle)
+        stand_row.addWidget(stand_home)
+
+        self.state_label = QLabel("—")
+        self.state_label.setWordWrap(True)
+        self.state_label.setTextFormat(Qt.TextFormat.RichText)
+        self.state_label.setStyleSheet("font-size: 13pt")
+        self.devices_label = QLabel("—")
+        self.devices_label.setTextFormat(Qt.TextFormat.RichText)
+
+        run_box = QGroupBox("Run")
+        run_layout = QVBoxLayout(run_box)
+        run_layout.addLayout(inputs)
+        run_layout.addLayout(controls)
+        run_layout.addLayout(stand_row)
+        run_layout.addWidget(self.state_label)
+        run_layout.addWidget(self.devices_label)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.addWidget(self.table, stretch=1)
+        left_layout.addLayout(plan_buttons)
+        left_layout.addWidget(run_box)
+
+        # --- right: live plots ---
+        self.plots = pg.GraphicsLayoutWidget()
+        self.p_alpha = self._plot(0, "alpha [deg]")
+        self.p_cmd = self._plot(1, "surface cmd [deg]")
+        self.p_load = self._plot(2, "load cell")
+        self.p_taps = self._plot(3, "taps mean, q [Pa]")
+        self.steady_curve = self.p_alpha.plot(pen=None, fillLevel=0, brush=STEADY_BRUSH)
+        self.alpha_curve = self.p_alpha.plot(pen=series_pen(0, 2), name="measured")
+        self.alpha_target_curve = self.p_alpha.plot(pen=series_pen(0, 1, dashed=True), name="target")
+        names = CONFIG.rig.surface_names
+        self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k]) for k in range(CONFIG.rig.n_surfaces)]
+        self.fz_curve = self.p_load.plot(pen=series_pen(1, 2), name="Fz [N]")
+        self.my_curve = self.p_load.plot(pen=series_pen(3, 2), name="My [N m]")
+        self.taps_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap")
+        self.q_curve = self.p_taps.plot(pen=series_pen(7, 2), name="q")
+
+        # --- bottom: messages ---
+        self.messages = QPlainTextEdit(readOnly=True)
+        self.stand_log = QPlainTextEdit(readOnly=True)
+        logs = QTabWidget()
+        logs.addTab(self.messages, "Recorder")
+        logs.addTab(self.stand_log, "Stand")
+
+        right = QSplitter(Qt.Orientation.Vertical)
+        right.addWidget(self.plots)
+        right.addWidget(logs)
+        right.setSizes([600, 200])
+        body = QSplitter(Qt.Orientation.Horizontal)
+        body.addWidget(left)
+        body.addWidget(right)
+        left.setMinimumWidth(420)
+        body.setStretchFactor(0, 2)
+        body.setStretchFactor(1, 3)
+        body.setSizes([560, 840])
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(body, stretch=1)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start(POLL_MS)
+        self._load_plan()
+        self._set_enabled(None)
+
+    def _plot(self, row: int, label: str) -> pg.PlotItem:
+        plot = self.plots.addPlot(row=row, col=0)
+        plot.setLabel("left", label)
+        plot.showGrid(x=True, y=True, alpha=0.3)
+        plot.addLegend(offset=(5, 5), labelTextSize="7pt")
+        if row:
+            plot.setXLink(self.p_alpha)
+        return plot
+
+    # ---- devices and recording --------------------------------------------------------------------------------------
+
+    def _refresh_ports(self) -> None:
+        ports = serial_ports()
+        for box in (self.stand_port, self.pcb_port, self.daq_port):
+            current = box.currentText()
+            box.clear()
+            box.addItems([MOCK, *ports])
+            if current in (MOCK, *ports):
+                box.setCurrentText(current)
+
+    def _day_changed(self) -> None:
+        if self.recorder is not None:
+            self.day.setText(str(self.paths.root))  # the day is fixed while recording
+            return
+        self.paths = DayPaths(Path(self.day.text()))
+        self._load_plan()
+
+    def _toggle_recording(self) -> None:
+        if self.recorder is None:
+            recorder = Recorder(self.paths, self.stand_port.currentText(), self.pcb_port.currentText(),
+                                self.daq_port.currentText())
+            try:
+                recorder.start()
+            except Exception as error:
+                QMessageBox.critical(self, "Cannot start recording", str(error))
+                recorder.stop()
+                return
+            self.recorder = recorder
+            self.record_btn.setText("Stop recording")
+        else:
+            self.shutdown()
+        self._set_enabled(self.recorder.snapshot() if self.recorder else None)
+
+    def shutdown(self) -> bool:
+        """Stop recording (on Stop or when the window closes). Asks first if a run is going. False if cancelled."""
+        if self.recorder is None:
+            return True
+        snap = self.recorder.snapshot()
+        if snap is not None and snap.run:
+            answer = QMessageBox.question(self, "Run in progress",
+                                          f"Run {snap.run} is going. Abort it and stop recording?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        self.recorder.stop()
+        self.recorder = None
+        self.record_btn.setText("Start recording")
+        self.session_label.setText(_dot(IDLE, "not recording"))
+        self._load_plan()
+        return True
+
+    def _call(self, action: Callable[[Recorder], None]) -> None:
+        if self.recorder is None:
+            QMessageBox.information(self, "Not recording", "Start recording first.")
+            return
+        action(self.recorder)
+
+    # ---- plan -------------------------------------------------------------------------------------------------------
+
+    def _load_plan(self) -> None:
+        self.table.setRowCount(0)
+        try:
+            matrix = load_run_matrix(self.paths.plan_file)
+        except (OSError, ValueError) as error:
+            self.messages.appendPlainText(f"cannot read the plan {self.paths.plan_file}: {error}")
+            return
+        recorded: dict[str, list[str]] = {}
+        for run in self.paths.recorded_runs():
+            m = meta(self.paths, run)
+            recorded.setdefault(str(m["plan_id"]), []).append(f"{run} {m['status']}")
+        for row in matrix.iter_rows(named=True):
+            plan_id = str(row["plan_id"])
+            minutes = ""
+            try:
+                minutes = f"{schedule.duration_s(schedule.read_schedule(self.paths.schedule_file(plan_id))) / 60:.1f}"
+            except (OSError, ValueError):
+                minutes = "no CSV"
+            done = recorded.get(plan_id, [])
+            cells = (plan_id, row["priority"], row["test"], row["speed_m_s"], row["alpha"], row["points"], minutes,
+                     ", ".join(done))
+            i = self.table.rowCount()
+            self.table.insertRow(i)
+            for j, value in enumerate(cells):
+                item = QTableWidgetItem("" if value is None else f"{value:g}" if isinstance(value, float) else str(value))
+                if done and any(d.endswith("complete") for d in done):
+                    item.setForeground(QColor(GOOD))
+                self.table.setItem(i, j, item)
+        self.table.resizeColumnsToContents()
+        self.table.setColumnWidth(2, min(self.table.columnWidth(2), TEST_COLUMN_PX))  # the Test text is long
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+
+    def _generate(self) -> None:
+        schedule.generate(self.paths)
+        self._load_plan()
+        self.messages.appendPlainText("schedules written for runs that had none (see the console for details)")
+
+    def _selected_plan(self) -> str | None:
+        rows = self.table.selectionModel().selectedRows()
+        return self.table.item(rows[0].row(), 0).text() if rows else None
+
+    def _start_run(self) -> None:
+        plan_id = self._selected_plan()
+        if plan_id is None:
+            QMessageBox.information(self, "No run", "Pick a run in the table.")
+            return
+        speed = self.table.item(self.table.currentRow(), 3).text()
+        self._call(lambda r: r.start_run(plan_id, RunInputs(self.temp.value(), self.p_atm.value(), self.notes.text())))
+        self.messages.appendPlainText(f"asked to start {plan_id}: the tunnel should be at {speed} m/s")
+
+    def _abort(self) -> None:
+        snap = self.recorder.snapshot() if self.recorder else None
+        if snap is None or not snap.run:
+            return
+        if QMessageBox.question(self, "Abort", f"Abort run {snap.run}?") == QMessageBox.StandardButton.Yes:
+            self._call(lambda r: r.abort())
+
+    # ---- live view --------------------------------------------------------------------------------------------------
+
+    def _set_enabled(self, snap: Snapshot | None) -> None:
+        recording = snap is not None
+        in_run = recording and bool(snap.run)  # type: ignore[union-attr]
+        paused = in_run and snap.paused  # type: ignore[union-attr]
+        self.start_btn.setEnabled(recording and not in_run)
+        self.pause_btn.setEnabled(in_run and not paused)
+        self.resume_btn.setEnabled(paused)
+        self.next_btn.setEnabled(in_run)
+        self.abort_btn.setEnabled(in_run)
+        self.neutral_btn.setEnabled(recording)
+        for box in (self.stand_port, self.pcb_port, self.daq_port):
+            box.setEnabled(not recording)
+        self.day.setEnabled(not recording)
+
+    def _poll(self) -> None:
+        if self.recorder is None:
+            return
+        snap = self.recorder.snapshot()
+        if snap is None:
+            return
+        self._set_enabled(snap)
+        if self._last_run and not snap.run:
+            self._load_plan()  # a run just ended: show it as recorded
+        self._last_run = snap.run
+        self.session_label.setText(_dot(GOOD, f"recording {snap.session}  t = {snap.t:,.0f} s  "
+                                              f"late ticks {snap.late_ticks}"))
+        self._show_state(snap)
+        self._show_devices(snap)
+        self._show_plots(snap)
+        if snap.messages != self._shown_messages:
+            new = snap.messages[len(self._shown_messages):] if snap.messages[:len(self._shown_messages)] == \
+                self._shown_messages else snap.messages
+            for line in new:
+                self.messages.appendPlainText(line)
+            self._shown_messages = list(snap.messages)
+        log = "\n".join(snap.stand_log[-100:])
+        if log != self.stand_log.toPlainText():
+            self.stand_log.setPlainText(log)
+            self.stand_log.verticalScrollBar().setValue(self.stand_log.verticalScrollBar().maximum())
+
+    def _show_state(self, snap: Snapshot) -> None:
+        stand = snap.stand
+        stand_text = "no status yet" if stand is None else (
+            f"{stand.aoa_deg:.2f}° ({stand.state}{'' if stand.homed else ', not homed'})")
+        if not snap.run:
+            self.state_label.setText(f"<b>{snap.phase}</b> between runs<br>stand {stand_text}")
+            return
+        colour = BAD if snap.paused else GOOD if snap.phase in ("hold", "operator") else WARN
+        left = "" if math.isnan(snap.phase_left_s) else f", {snap.phase_left_s:.1f} s left"
+        pause = f"<br><span style='color:{BAD}'><b>PAUSED</b>: {snap.pause_reason}</span>" if snap.paused else ""
+        operator = "<br><b>Operator hold: press Next when ready</b>" if snap.phase == "operator" else ""
+        self.state_label.setText(
+            f"<b>{snap.run}</b> segment {snap.segment + 1}/{snap.n_segments}: {snap.label}<br>"
+            f"<span style='color:{colour}'><b>{snap.phase}</b></span>{left}{pause}{operator}<br>"
+            f"alpha target {snap.alpha_target:.2f}°, stand {stand_text}")
+
+    def _show_devices(self, snap: Snapshot) -> None:
+        parts = []
+        for name, h in snap.health.items():
+            colour = GOOD if h.ok else BAD
+            age = "never" if math.isinf(h.age_s) else f"{h.age_s:.2f} s ago"
+            parts.append(_dot(colour, f"{name} {h.rate_hz:.0f}/s, last {age}"))
+        q = "" if math.isnan(snap.q) else f"   q {snap.q:.0f} Pa"
+        self.devices_label.setText("   ".join(parts) + q)
+
+    def _show_plots(self, snap: Snapshot) -> None:
+        p = snap.plot
+        if len(p["t"]) < 2:
+            return
+        t = p["t"] - p["t"][-1]  # seconds before now
+        self.alpha_curve.setData(t, p["alpha"], connect="finite")
+        self.alpha_target_curve.setData(t, p["alpha_target"], connect="finite")
+        finite = p["alpha"][np.isfinite(p["alpha"])]
+        top = float(finite.max()) + 1 if len(finite) else 1.0
+        self.steady_curve.setData(t, p["steady"] * top)
+        for k, curve in enumerate(self.cmd_curves):
+            curve.setData(t, p["cmd"][:, k])
+        self.fz_curve.setData(t, p["fz"], connect="finite")
+        self.my_curve.setData(t, p["my"], connect="finite")
+        self.taps_curve.setData(t, p["taps_mean"], connect="finite")
+        self.q_curve.setData(t, p["q"], connect="finite")

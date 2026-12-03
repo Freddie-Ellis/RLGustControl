@@ -12,6 +12,7 @@ from src.ui.tabs.rollout_tab import RolloutTab
 from src.ui.tabs.runs_tab import RunsTab
 from src.ui.tabs.session_tab import SessionTab
 from src.ui.tabs.train_tab import TrainTab
+from src.ui.tabs.tunnel_tab import TunnelTab
 
 
 class MainWindow(QMainWindow):
@@ -26,6 +27,7 @@ class MainWindow(QMainWindow):
         self.session = SessionTab()
         self.compare = CompareTab()
         self.cfd = CfdTab()
+        self.tunnel = TunnelTab()
         self.profiler: cProfile.Profile | None = None  # a profile of the UI being taken now, if any
 
         self.profile_shortcut = QShortcut("Ctrl+Shift+P", self)
@@ -38,6 +40,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.session, "SAC Session")
         self.tabs.addTab(self.compare, "Compare")
         self.tabs.addTab(self.cfd, "CFD")
+        self.tabs.addTab(self.tunnel, "Wind Tunnel Test")
         self.setCentralWidget(self.tabs)
 
         self.runs.replay_requested.connect(self._replay)
@@ -61,7 +64,7 @@ class MainWindow(QMainWindow):
         self.compare.refresh()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self.session.shutdown():
+        if not self.session.shutdown() or not self.tunnel.shutdown():
             event.ignore()
             return
         self.train.shutdown()

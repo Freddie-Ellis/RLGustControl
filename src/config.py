@@ -16,6 +16,11 @@ class RigParams(BaseModel):
 
     n_taps: int = 48
     n_surfaces: int = 12
+    # Control surfaces in command order (index k = actuator k = cmd_k), as the CFD and cad/uav/geometry.toml name them.
+    surface_names: tuple[str, ...] = (
+        "wingtip_r", "wingtip_l", "le_flap_r", "le_flap_l", "obte_flap_r", "obte_flap_l", "ibte_flap_r",
+        "ibte_flap_l", "upr_splitter_flap_r", "upr_splitter_flap_l", "lwr_splitter_flap_r", "lwr_splitter_flap_l",
+    )
     # Travel of every control surface. 0 deg is neutral (flush with the wing): the safe state, and where the
     # surfaces sit in a baseline episode. The policy's action -1..1 maps linearly onto min..max.
     actuator_min_deg: float = -50
@@ -55,6 +60,8 @@ class RigParams(BaseModel):
 
     @model_validator(mode="after")
     def _check_surfaces(self) -> Self:
+        if len(self.surface_names) != self.n_surfaces:
+            raise ValueError(f"{len(self.surface_names)} surface_names for {self.n_surfaces} surfaces")
         for name in ("splitter_surfaces", "leading_edge_surfaces"):
             if bad := [k for k in getattr(self, name) if not 0 <= k < self.n_surfaces]:
                 raise ValueError(f"{name} {bad} are not surfaces 0..{self.n_surfaces - 1}")

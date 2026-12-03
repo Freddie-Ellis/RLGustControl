@@ -24,12 +24,10 @@ from src.cfd.case import FlowCondition
 from src.cfd.geometry import GeometryConfig
 from src.cfd.mesh import MeshSettings
 from src.cfd.solve import check_condition
+from src.config import CONFIG
 
 # actuator_<k>_deg column -> control surface in the geometry (the order of src/config.py's rig surfaces).
-ACTUATOR_SURFACES: tuple[str, ...] = (
-    "wingtip_r", "wingtip_l", "le_flap_r", "le_flap_l", "obte_flap_r", "obte_flap_l", "ibte_flap_r",
-    "ibte_flap_l", "upr_splitter_flap_r", "upr_splitter_flap_l", "lwr_splitter_flap_r", "lwr_splitter_flap_l",
-)
+ACTUATOR_SURFACES: tuple[str, ...] = CONFIG.rig.surface_names
 ACTUATOR_COLUMNS: list[str] = [f"{s}_deg" for s in ACTUATOR_SURFACES]
 NUMBERED_COLUMNS: list[str] = [f"actuator_{k}_deg" for k in range(len(ACTUATOR_SURFACES))]
 

@@ -12,7 +12,20 @@
  *   <number> go to that angle in degrees, e.g.  12.5   -5   0   -9.68
  *   p        print current position
  *   j <n>    jog n encoder pulses (+ extends, - retracts), for calibration
- *   x        stop (sending anything during a move aborts it)
+ *   x        stop (sending anything during a move aborts it, except '?')
+ *   ?        print one status line now. Safe during a move or sweep: it is
+ *            the only character that does NOT abort.
+ *   r <ms>   stream a status line every <ms> (20 or more) in every state:
+ *            idle, moving, homing, holding. r 0 stops it. Off at power-up.
+ *            The recorder (src/hw/tunnel) turns it on and sends nothing
+ *            else while the actuator is moving.
+ *            Status line: ST,<ms>,<count>,<aoa_deg>,<target_deg>,<state>,<homed>
+ *              ms          Arduino millis()
+ *              count       encoder pulses from home
+ *              aoa_deg     angle from the count; nan while the position is unknown
+ *              target_deg  last commanded angle; nan if none yet
+ *              state       IDLE, BUSY, MOVING, HOLD (sweep hold), HOMING
+ *              homed       1 or 0
  *   t        hardware test: each relay on for 2 s, reports encoder activity
  *   s <angle>:<hold_s>,<angle>:<hold_s>,...
  *            sweep: go to each angle and hold it, e.g.  s 0:5,2:5,4:10
@@ -36,6 +49,10 @@
  */
 
 #include <stdlib.h>
+#include <math.h>
+
+void serviceStatus();   // status stream, defined after the kinematics
+void printStatus();
 
 // ------------------------------------------------------------------
 // Pins
@@ -100,6 +117,7 @@ const uint16_t LINE_IDLE_MS       = 100;    // ends a command sent with no newli
 const uint16_t AOA_PRINT_MS       = 250;    // live AoA print interval while moving
 const uint16_t LINE_MAX           = 400;    // longest command line, incl. sweeps
 const uint8_t  SWEEP_MAX_STEPS    = 40;
+const uint16_t STATUS_MIN_MS      = 20;     // fastest status stream (a line is ~45 chars at 115200 baud)
 
 // ------------------------------------------------------------------
 // Encoder state (shared with ISR)
@@ -199,6 +217,11 @@ bool positionKnown() {
 
 bool     stopRequested = false;     // set by an abort or a fault; ends a sweep
 
+// Status stream for the recorder ('r <ms>'). 0 = off.
+uint16_t statusMs     = 0;
+uint32_t lastStatusMs = 0;
+float    targetDeg    = NAN;        // last commanded angle, for the status line
+
 char     lineBuf[LINE_MAX];
 uint16_t lineLen    = 0;
 uint32_t lastCharMs = 0;
@@ -270,6 +293,7 @@ void settle() {
   where = W_SETTLE;
   while (msSinceActivity() < SETTLE_QUIET_MS) {
     if (millis() - t0 > SETTLE_TIMEOUT_MS) break;
+    serviceStatus();
   }
   noInterrupts(); countDir = 0; interrupts();
   where = was;
@@ -280,12 +304,16 @@ void stopAndSettle() {
   settle();
 }
 
-// Any character except a line ending aborts the current move. The line ending
-// of the command that started the move may still be arriving, so skip those.
+// Any character except a line ending or '?' aborts the current move. The line
+// ending of the command that started the move may still be arriving, so skip
+// those. '?' asks for a status line and lets the move carry on. Every busy loop
+// calls this, so it also keeps the status stream going.
 bool abortRequested() {
+  serviceStatus();
   while (Serial.available()) {
     char ch = Serial.read();
     if (ch == '\r' || ch == '\n') continue;
+    if (ch == '?') { printStatus(); continue; }
     delay(20);                                   // let the rest of the line arrive
     while (Serial.available()) Serial.read();    // flush it
     stopRequested = true;
@@ -338,6 +366,49 @@ void printAoA(const __FlashStringHelper *state) {
   Serial.print(',');
   Serial.println(state);
   where = was;
+}
+
+// ==================================================================
+// Status stream (for the recorder): see 'r' and '?' in the header.
+// ==================================================================
+const __FlashStringHelper *stateName(uint8_t w) {
+  switch (w) {
+    case W_IDLE:       return F("IDLE");
+    case W_SWEEP_HOLD: return F("HOLD");
+    case W_HOME:       return F("HOMING");
+    case W_SWEEP_MOVE:
+    case W_DRIVE:
+    case W_FINE:
+    case W_SETTLE:     return F("MOVING");
+    default:           return F("BUSY");
+  }
+}
+
+void printStatus() {
+  uint8_t was = where;
+  Serial.print(F("ST,"));
+  Serial.print(millis());
+  Serial.print(',');
+  Serial.print(getCount());
+  Serial.print(',');
+  if (positionKnown()) Serial.print(pulsesToAngle(getCount()), 2);
+  else                 Serial.print(F("nan"));
+  Serial.print(',');
+  if (isnan(targetDeg)) Serial.print(F("nan"));
+  else                  Serial.print(targetDeg, 2);
+  Serial.print(',');
+  Serial.print(stateName(was));
+  Serial.print(',');
+  Serial.println(homed ? 1 : 0);
+}
+
+// Print a status line if the stream is on and one is due.
+void serviceStatus() {
+  if (statusMs == 0) return;
+  uint32_t now = millis();
+  if (now - lastStatusMs < statusMs) return;
+  lastStatusMs = now;
+  printStatus();
 }
 
 // ==================================================================
@@ -604,6 +675,7 @@ void goToAngle(float theta) {
   Serial.println(F(" deg"));
 
   if (!angleToPulses(theta, pulses, strokeMM)) {
+    // targetDeg keeps the last valid target: nothing moves
     Serial.print(F("[CMD] Out of range. Allowed "));
     Serial.print(ANGLE_MIN_DEG, 2);
     Serial.print(F(" to "));
@@ -611,6 +683,7 @@ void goToAngle(float theta) {
     Serial.println(F(" deg"));
     return;
   }
+  targetDeg = theta;
   Serial.print(F("[CMD] Stroke "));
   Serial.print(strokeMM, 2);
   Serial.print(F(" mm -> "));
@@ -765,6 +838,20 @@ void handleLine(char *s) {
   if (*s == 'j' || *s == 'J') { jog(atol(s + 1)); return; }
   if (*s == 't' || *s == 'T') { hardwareTest(); return; }
   if (*s == 's' || *s == 'S') { runSweep(s + 1); return; }
+  if (*s == '?') { printStatus(); return; }
+  if (*s == 'r' || *s == 'R') {
+    long ms = atol(s + 1);
+    if (ms < 0 || ms > 60000L) {
+      Serial.println(F("[STATUS] Use r <ms>, 0 (off) or 20 to 60000"));
+      return;
+    }
+    statusMs = (ms == 0) ? 0 : (uint16_t)max(ms, (long)STATUS_MIN_MS);
+    lastStatusMs = millis();
+    Serial.print(F("[STATUS] Stream every "));
+    Serial.print(statusMs);
+    Serial.println(F(" ms (0 = off)"));
+    return;
+  }
   if (*s == 'p' || *s == 'P') {
     int32_t c = getCount();
     Serial.print(F("[POS] homed="));
@@ -784,7 +871,7 @@ void handleLine(char *s) {
   double v = strtod(s, &end);
   while (*end == ' ') end++;
   if (end == s || *end != '\0') {
-    Serial.println(F("[CMD] Not understood. Use: h, p, x, t, j <n>, s <hold_s> <angles>, or an angle like 12.5"));
+    Serial.println(F("[CMD] Not understood. Use: h, p, x, t, ?, r <ms>, j <n>, s <hold_s> <angles>, or an angle like 12.5"));
     return;
   }
   goToAngle((float)v);
@@ -912,4 +999,5 @@ void setup() {
 void loop() {
   where = W_IDLE;
   handleSerial();
+  serviceStatus();
 }

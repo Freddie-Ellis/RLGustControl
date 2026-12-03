@@ -1,0 +1,809 @@
+"""The open-loop recorder: records every device all day and plays the planned runs on top.
+
+A session starts when the recorder starts and runs until it stops. Everything every device sends is written to
+<day>/data/continuous/<session>/<stream>/ in parquet chunks (FLUSH_S apart, so a crash loses seconds), including the
+transients between runs. Every row carries the conditions it was recorded in: run, segment, phase and steady, so
+post-processing can filter on them directly (e.g. steady rows of D3, or the stand moving between runs).
+
+A 100 Hz tick (src/hw/clock.py) drives everything:
+    1. drain every device and stamp its new rows with the current conditions;
+    2. check the devices are alive: one that stops sending pauses a run;
+    3. advance the run (see schedule.py): alpha -> ramp -> settle -> hold per segment, then back to neutral;
+    4. send the surface commands to the PCB (every tick: its watchdog needs them);
+    5. write a tick row: commands, targets, conditions and per-tick means of every sensor.
+
+Settled means: the stand reports IDLE at the segment's alpha (within ALPHA_TOL_DEG), the surfaces have reached their
+targets and settle_s has passed, and every device is sending. Anything else during settle or hold restarts the settle
+(counted in the segment's `resettles`), so a hold window is only ever recorded still.
+
+Controls (thread-safe, from the UI): start_run, pause, resume, next_segment, abort, neutral, home_stand, stand_to.
+A run's folder (<day>/data/<run>/) gets meta.json at the start (status "running") and again at the end, with the
+played schedule and segments.parquet: each segment's times on the session clock, its hold window among them.
+"""
+
+import json
+import math
+import queue
+import subprocess
+import threading
+import time
+import traceback
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+
+from src.config import CONFIG, ROOT
+from src.hw.clock import FixedRateClock
+from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.devices import LOAD_COLUMNS, TAP_COLUMNS, Devices, StandStatus, open_devices
+from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, to_frame
+from src.ml.atomic import atomic_write_text, replace, tmp_path
+
+TICK_DT_S: float = 0.01
+FLUSH_S: float = 5.0  # chunk length of the continuous files
+STALL_S: dict[str, float] = {"pcb": 0.5, "daq": 0.5, "stand": 1.0}  # silence that counts as a device dropping out
+ALPHA_TOL_DEG: float = 0.2  # TODO: the stand locks to ~0.2 mm; confirm on the rig. Reached alpha within this
+ALPHA_TIMEOUT_S: float = 180.0  # a stand move this long pauses the run
+STAND_RETRIES: int = 2  # re-sends of an alpha the stand stopped short of
+PLOT_WINDOW_S: float = 30.0  # what the snapshot keeps for live plots
+N_SURFACES: int = CONFIG.rig.n_surfaces
+STREAMS: tuple[str, ...] = ("daq", "pcb", "stand", "tick")
+TAP_LAYOUT_FILE: Path = ROOT / "src" / "ml" / "taps" / "selections" / "taps.parquet"
+CONDITION_SCHEMA: dict[str, Any] = {"run": pl.String, "plan_id": pl.String, "segment": pl.Int32, "phase": pl.String,
+                                    "steady": pl.Boolean}
+TICK_SCHEMA: dict[str, Any] = {
+    "tick": pl.Int64, "t": pl.Float64, "late_ms": pl.Float32, **CONDITION_SCHEMA, "label": pl.String,
+    "alpha_target": pl.Float32, "alpha": pl.Float32, "stand_state": pl.String, "stand_homed": pl.Boolean,
+    "pcb_samples": pl.UInt16, "daq_samples": pl.UInt16,
+    **{f"cmd_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
+    **{f"target_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
+    "q": pl.Float32, "temp_c": pl.Float32, **dict.fromkeys(LOAD_COLUMNS, pl.Float32),
+    **dict.fromkeys(TAP_COLUMNS, pl.Float32),
+}
+
+
+# ---- Continuous files -----------------------------------------------------------------------------------------------
+
+class ChunkWriter:
+    """Collects rows per stream and writes them as part-NNNNN.parquet every FLUSH_S, on its own thread."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._frames: dict[str, list[tuple[pl.DataFrame, dict[str, Any]]]] = {s: [] for s in STREAMS}
+        self._ticks: list[dict[str, Any]] = []
+        self._parts: dict[str, int] = dict.fromkeys(STREAMS, 0)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self.error: str | None = None
+        self._thread = threading.Thread(target=self._run, name="chunk-writer", daemon=True)
+        self._thread.start()
+
+    def add(self, stream: str, frame: pl.DataFrame, conditions: dict[str, Any]) -> None:
+        """Rows of one device, to be stamped with the conditions they were recorded in (here, off the tick)."""
+        with self._lock:
+            self._frames[stream].append((frame, conditions))
+
+    def add_tick(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self._ticks.append(row)
+
+    def _run(self) -> None:
+        while not self._stop.wait(FLUSH_S):
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            frames, self._frames = self._frames, {s: [] for s in STREAMS}
+            ticks, self._ticks = self._ticks, []
+        tables = {stream: [frame.with_columns(pl.lit(conditions[c], dtype).alias(c) for c, dtype in CONDITION_SCHEMA.items())
+                           for frame, conditions in parts]
+                  for stream, parts in frames.items()}
+        if ticks:
+            tables["tick"].append(pl.DataFrame(ticks, schema=TICK_SCHEMA, orient="row"))
+        for stream, parts in tables.items():
+            if not parts:
+                continue
+            try:
+                path = self.folder / stream / f"part-{self._parts[stream]:05d}.parquet"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                pl.concat(parts, how="diagonal_relaxed").write_parquet(tmp_path(path))
+                replace(tmp_path(path), path)
+                self._parts[stream] += 1
+            except Exception as error:  # never lose the recorder over a write: report it, keep the rows coming
+                self.error = f"writing {stream}: {error}"
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join()
+        self.flush()
+
+
+# ---- Run state ------------------------------------------------------------------------------------------------------
+
+@dataclass
+class RunInputs:
+    """What the operator enters for a run (meta.json)."""
+    temp_c: float | None = None
+    p_atm_pa: float | None = None
+    notes: str = ""
+
+
+@dataclass
+class SegmentRecord:
+    segment: int
+    label: str
+    t_start: float
+    t_alpha_done: float | None = None
+    t_ramp_done: float | None = None
+    t_hold_start: float | None = None
+    t_hold_end: float | None = None
+    resettles: int = 0
+    status: str = "incomplete"  # complete, skipped, incomplete
+
+
+@dataclass
+class Run:
+    plan_id: str
+    run: str
+    attempt: int
+    schedule_file: Path
+    segments: list[Segment]
+    inputs: RunInputs
+    t_start: float
+    index: int = 0
+    records: list[SegmentRecord] = field(default_factory=list)
+    status: str = "running"
+    t_end: float | None = None
+    # phase timing
+    phase_t0: float = 0.0
+    ramp_from: list[float] = field(default_factory=list)
+    ramp_s: float = 0.0
+    stand_sent_t: float = 0.0
+    stand_tries: int = 0
+    stand_pending: bool = False  # an angle waits for the stand to stop (anything sent mid-move is swallowed)
+    resume_phase: str = ""
+
+    @property
+    def segment(self) -> Segment:
+        return self.segments[self.index]
+
+    @property
+    def record(self) -> SegmentRecord:
+        return self.records[-1]
+
+
+@dataclass(frozen=True)
+class DeviceHealth:
+    rate_hz: float  # rows per second over the last second
+    age_s: float  # since the last row
+    ok: bool
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """What the UI shows, copied out under the lock."""
+    session: str
+    t: float
+    phase: str
+    paused: bool
+    pause_reason: str
+    run: str
+    plan_id: str
+    segment: int
+    n_segments: int
+    label: str
+    phase_left_s: float  # time left in a settle or hold, nan otherwise
+    alpha_target: float
+    stand: StandStatus | None
+    stand_log: list[str]
+    health: dict[str, DeviceHealth]
+    cmd: list[float]
+    target: list[float]
+    q: float
+    late_ticks: int
+    messages: list[str]
+    plot: dict[str, np.ndarray]  # t, alpha, alpha_target, steady, cmd (T, 12), fz, my, q, taps_mean
+
+
+# ---- Recorder -------------------------------------------------------------------------------------------------------
+
+class Recorder:
+    def __init__(self, paths: DayPaths, stand: str = "mock", pcb: str = "mock", daq: str = "mock") -> None:
+        self.paths = paths
+        self.specs = {"stand": stand, "pcb": pcb, "daq": daq}
+        self.session = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.folder = paths.continuous_dir / self.session
+        self.started_utc = datetime.now(UTC)
+        self._t0 = time.perf_counter()
+        self.devices: Devices | None = None
+        self.writer: ChunkWriter | None = None
+        self._commands: queue.Queue[tuple[str, tuple[Any, ...]]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._running = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        # state, touched only by the tick thread
+        self.run: Run | None = None
+        self.phase = "idle"
+        self.paused = False
+        self.pause_reason = ""
+        self.cmd = [0.0] * N_SURFACES
+        self.target = [0.0] * N_SURFACES
+        self.alpha_target = math.nan
+        self.stand: StandStatus | None = None
+        self.last_seen: dict[str, float] = {}
+        self.arrivals: dict[str, deque[tuple[float, int]]] = {s: deque() for s in ("pcb", "daq", "stand")}
+        self.q = math.nan
+        self.tick = 0
+        self.clock = FixedRateClock(TICK_DT_S)
+        self.messages: deque[str] = deque(maxlen=200)
+        self.plot: deque[tuple[float, ...]] = deque(maxlen=int(PLOT_WINDOW_S / TICK_DT_S))
+        self.run_ticks: list[dict[str, Any]] = []  # the current run's tick rows, for its meta statistics
+        self._snapshot: Snapshot | None = None
+
+    def now(self) -> float:
+        return time.perf_counter() - self._t0
+
+    # ---- lifecycle --------------------------------------------------------------------------------------------------
+
+    def start(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.devices = open_devices(self.specs["stand"], self.specs["pcb"], self.specs["daq"], self.now)
+        self.writer = ChunkWriter(self.folder)
+        atomic_write_text(self.folder / "session.json", json.dumps({
+            "session": self.session, "start_time": self.started_utc.isoformat(), "devices": self.specs,
+            "tick_dt_s": TICK_DT_S, "git_commit": git_commit(), "rig_params": CONFIG.rig.model_dump(mode="json"),
+        }, indent=2))
+        self._running.set()
+        self._thread = threading.Thread(target=self._loop, name="recorder", daemon=True)
+        self._thread.start()
+        self._say(f"session {self.session} started, recording to {self.folder}")
+
+    def stop(self) -> None:
+        """Abort any run, surfaces to neutral, stop recording and close the devices."""
+        if self._thread is not None:
+            self._commands.put(("shutdown", ()))
+            self._thread.join(timeout=5.0)
+        self._running.clear()
+        if self.devices is not None:
+            self.devices.pcb.neutral()
+            self.devices.close()
+        if self.writer is not None:
+            self.writer.close()
+
+    # ---- controls (any thread) --------------------------------------------------------------------------------------
+
+    def start_run(self, plan_id: str, inputs: RunInputs) -> None:
+        self._commands.put(("start_run", (plan_id, inputs)))
+
+    def pause(self, reason: str = "operator") -> None:
+        self._commands.put(("pause", (reason,)))
+
+    def resume(self) -> None:
+        self._commands.put(("resume", ()))
+
+    def next_segment(self) -> None:
+        self._commands.put(("next", ()))
+
+    def abort(self) -> None:
+        self._commands.put(("abort", ()))
+
+    def neutral(self) -> None:
+        """Surfaces to neutral at once (no ramp) and pause any run."""
+        self._commands.put(("neutral", ()))
+
+    def home_stand(self) -> None:
+        self._commands.put(("home", ()))
+
+    def stand_to(self, deg: float) -> None:
+        """Move the stand by hand, between runs only."""
+        self._commands.put(("stand_to", (deg,)))
+
+    def snapshot(self) -> Snapshot | None:
+        with self._lock:
+            return self._snapshot
+
+    # ---- tick loop --------------------------------------------------------------------------------------------------
+
+    def _loop(self) -> None:
+        self.clock.start()
+        try:
+            while self._running.is_set():
+                self.clock.wait()
+                try:
+                    if not self._tick():
+                        break
+                except Exception:
+                    # Keep recording: a bug in one tick must not stop the data. Surfaces neutral, any run paused.
+                    self._say("ERROR in the recorder tick:\n" + traceback.format_exc())
+                    self.cmd = [0.0] * N_SURFACES
+                    if self.run is not None and not self.paused:
+                        self._pause("recorder error (see messages)")
+        finally:
+            self.clock.close()
+
+    def _tick(self) -> bool:
+        assert self.devices is not None and self.writer is not None
+        t = self.now()
+        while not self._commands.empty():
+            name, args = self._commands.get_nowait()
+            if name == "shutdown":
+                if self.run is not None:
+                    self._finish_run("aborted", t)
+                return False
+            self._handle(name, args, t)
+
+        frames = self._drain(t)
+        self._check_devices(t)
+        if self.run is not None and not self.paused:
+            self._advance(t)
+        elif self.run is None and self.phase == "return":
+            self._ramp_home(t)
+        if self.phase != "no_commands":
+            self.devices.pcb.command(self.cmd)
+        row = self._tick_row(t, frames)
+        self.writer.add_tick(row)
+        if self.run is not None:
+            self.run_ticks.append(row)
+        self._publish(t, row)
+        self.tick += 1
+        return True
+
+    def _conditions(self) -> dict[str, Any]:
+        run = self.run
+        return {
+            "run": run.run if run else None,
+            "plan_id": run.plan_id if run else None,
+            "segment": run.index if run else None,
+            "phase": "paused" if self.paused else self.phase,
+            "steady": self._steady(),
+        }
+
+    def _steady(self) -> bool:
+        return not self.paused and self.phase in ("hold", "operator")
+
+    def _drain(self, t: float) -> dict[str, pl.DataFrame]:
+        assert self.devices is not None and self.writer is not None
+        conditions = self._conditions()
+        frames: dict[str, pl.DataFrame] = {}
+        for name, device in (("pcb", self.devices.pcb), ("daq", self.devices.daq), ("stand", self.devices.stand)):
+            frame = device.drain()
+            if frame is None or frame.is_empty():
+                continue
+            frames[name] = frame
+            self.last_seen[name] = t
+            self.arrivals[name].append((t, frame.height))
+            self.writer.add(name, frame, conditions)
+        if "stand" in frames:
+            last = frames["stand"].row(-1, named=True)
+            self.stand = StandStatus(t=last["t"], aoa_deg=float(last["aoa_deg"]), target_deg=float(last["target_deg"]),
+                                     state=str(last["state"]), homed=bool(last["homed"]))
+        if "daq" in frames and "q" in frames["daq"].columns:
+            self.q = float(frames["daq"]["q"].mean())  # type: ignore[arg-type]
+        return frames
+
+    def health(self, t: float) -> dict[str, DeviceHealth]:
+        out = {}
+        for name, arrivals in self.arrivals.items():
+            while arrivals and arrivals[0][0] < t - 1.0:
+                arrivals.popleft()
+            age = t - self.last_seen.get(name, -math.inf)
+            out[name] = DeviceHealth(rate_hz=sum(n for _, n in arrivals), age_s=age, ok=age < STALL_S[name])
+        return out
+
+    def _check_devices(self, t: float) -> None:
+        if self.run is None or self.paused or t < 1.0:
+            return
+        dead = [name for name, h in self.health(t).items() if not h.ok]
+        if dead:
+            self._pause(f"no data from {', '.join(dead)}")
+
+    # ---- run playing ------------------------------------------------------------------------------------------------
+
+    def _handle(self, name: str, args: tuple[Any, ...], t: float) -> None:
+        assert self.devices is not None
+        run = self.run
+        if name == "start_run":
+            if run is not None:
+                self._say(f"run {run.run} is still going: abort it first")
+                return
+            self._start_run(args[0], args[1], t)
+        elif name == "pause":
+            if run is not None and not self.paused:
+                self._pause(args[0])
+        elif name == "resume":
+            if run is not None and self.paused:
+                self._resume(t)
+        elif name == "next":
+            if run is not None:
+                if self.phase == "operator":
+                    run.record.t_hold_end = t
+                    run.record.status = "complete"
+                else:
+                    run.record.status = "skipped"
+                    self._say(f"{run.run}: segment {run.index} skipped")
+                self._next_segment(t)
+        elif name == "abort":
+            if run is not None:
+                if self.phase == "alpha" and self.stand is not None and not self.stand.idle:
+                    self.devices.stand.stop()
+                self._finish_run("aborted", t)
+        elif name == "neutral":
+            self.cmd = [0.0] * N_SURFACES
+            self.target = [0.0] * N_SURFACES
+            if run is not None and not self.paused:
+                self._pause("surfaces sent to neutral")
+            self._say("surfaces to neutral")
+        elif name == "home":
+            if run is not None and not self.paused:
+                self._say("homing is only allowed between runs or with the run paused")
+            else:
+                self.devices.stand.home()
+        elif name == "stand_to":
+            if run is not None:
+                self._say("move the stand by hand only between runs")
+            elif self.stand is not None and not self.stand.idle:
+                self._say("the stand is busy: wait until it is idle")
+            else:
+                self.alpha_target = float(args[0])
+                self.devices.stand.go_to(self.alpha_target)
+
+    def _start_run(self, plan_id: str, inputs: RunInputs, t: float) -> None:
+        schedule_file = self.paths.schedule_file(plan_id)
+        try:
+            segments = read_schedule(schedule_file)
+        except (OSError, ValueError) as error:
+            self._say(f"cannot start {plan_id}: {error}")
+            return
+        if not segments:
+            self._say(f"cannot start {plan_id}: its schedule is empty")
+            return
+        run_id, attempt = self.paths.next_run_id(plan_id)
+        self.run = Run(plan_id=plan_id, run=run_id, attempt=attempt, schedule_file=schedule_file, segments=segments,
+                       inputs=inputs, t_start=t)
+        self.paused, self.pause_reason = False, ""
+        self.run_ticks = []
+        self.paths.run_dir(run_id).mkdir(parents=True, exist_ok=True)
+        to_frame(segments).write_csv(self.paths.run_dir(run_id) / "actuators.csv")
+        self._write_meta(t)
+        self._say(f"run {run_id} started ({plan_id}, {len(segments)} segments)")
+        self._enter_segment(t)
+
+    def _enter_segment(self, t: float) -> None:
+        run = self.run
+        assert run is not None and self.devices is not None
+        seg = run.segment
+        run.records.append(SegmentRecord(segment=run.index, label=seg.label, t_start=t))
+        run.stand_tries = 0
+        self.target = list(seg.deg)
+        self._go_alpha(t)
+
+    def _go_alpha(self, t: float) -> None:
+        """Send the segment's alpha unless the stand is already there and idle."""
+        run = self.run
+        assert run is not None and self.devices is not None
+        alpha = run.segment.alpha_deg
+        self.alpha_target = alpha
+        self.phase = "alpha"
+        run.phase_t0 = t
+        if self._stand_at(alpha):
+            self._alpha_done(t)
+            return
+        run.stand_sent_t = t
+        if self.stand is not None and not self.stand.idle:
+            # Never send an angle to a moving stand: the firmware aborts the move and swallows whatever else
+            # arrives with it. Stop it, then send the angle once it reports idle.
+            self.devices.stand.stop()
+            run.stand_pending = True
+            return
+        run.stand_pending = False
+        self.devices.stand.go_to(alpha)
+
+    def _stand_at(self, alpha: float) -> bool:
+        s = self.stand
+        return (s is not None and s.idle and math.isfinite(s.aoa_deg) and abs(s.aoa_deg - alpha) <= ALPHA_TOL_DEG
+                and math.isfinite(s.target_deg) and abs(s.target_deg - alpha) < 0.01)
+
+    def _alpha_done(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        run.record.t_alpha_done = t
+        self._start_ramp(t)
+
+    def _start_ramp(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        run.ramp_from = list(self.cmd)
+        run.ramp_s = max(abs(b - a) for a, b in zip(self.cmd, self.target, strict=True)) / run.segment.ramp_deg_s
+        run.phase_t0 = t
+        self.phase = "ramp"
+
+    def _advance(self, t: float) -> None:
+        run = self.run
+        assert run is not None and self.devices is not None
+        seg = run.segment
+        elapsed = t - run.phase_t0
+        if self.phase == "alpha":
+            s = self.stand
+            fresh = s is not None and s.t > run.stand_sent_t + 0.2  # a status from after the command
+            if run.stand_pending:
+                if fresh and s is not None and s.idle:
+                    run.stand_pending = False
+                    self.devices.stand.go_to(seg.alpha_deg)
+                    run.stand_sent_t = t
+                elif elapsed > ALPHA_TIMEOUT_S:
+                    self._pause("the stand did not stop to take its new angle")
+            elif s is not None and fresh and math.isnan(s.aoa_deg):
+                self._pause("the stand's position is unknown: home it ('Home stand'), then resume")
+            elif fresh and self._stand_at(seg.alpha_deg):
+                self._alpha_done(t)
+            elif fresh and s is not None and s.idle and abs(s.target_deg - seg.alpha_deg) < 0.01:
+                if run.stand_tries < STAND_RETRIES:  # stopped short (fine adjust gave up): try again
+                    run.stand_tries += 1
+                    self.devices.stand.go_to(seg.alpha_deg)
+                    run.stand_sent_t = t
+                else:
+                    self._pause(f"the stand stopped at {s.aoa_deg:.2f}, not {seg.alpha_deg:.2f} deg")
+            elif elapsed > ALPHA_TIMEOUT_S:
+                self._pause(f"the stand took over {ALPHA_TIMEOUT_S:.0f} s to reach {seg.alpha_deg:.2f} deg")
+        elif self.phase == "ramp":
+            f = 1.0 if run.ramp_s <= 0 else min(1.0, elapsed / run.ramp_s)
+            self.cmd = [a + (b - a) * f for a, b in zip(run.ramp_from, self.target, strict=True)]
+            if f >= 1.0:
+                run.record.t_ramp_done = t
+                self._start_settle(t)
+        elif self.phase == "settle":
+            if not self._still(seg):
+                self._resettle(t)
+            elif elapsed >= seg.settle_s:
+                if seg.mode == "stop_commands":
+                    self.phase = "no_commands"
+                    self._say("surface commands stopped: the surfaces should go to neutral by themselves")
+                else:
+                    self.phase = "hold"
+                    run.record.t_hold_start = t
+                run.phase_t0 = t
+        elif self.phase == "hold":
+            if not self._still(seg):
+                self._resettle(t)
+            elif elapsed >= seg.hold_s:
+                run.record.t_hold_end = t
+                if seg.mode == "operator":
+                    self.phase = "operator"  # still steady; Next ends it
+                    self._say(f"{run.run} segment {run.index}: held {seg.hold_s:.0f} s, press Next when ready")
+                else:
+                    run.record.status = "complete"
+                    self._next_segment(t)
+        elif self.phase == "operator":
+            if self._still(seg):
+                run.record.t_hold_end = t
+            else:
+                self._resettle(t)
+        elif self.phase == "no_commands":
+            if elapsed >= seg.hold_s:
+                self.cmd = [0.0] * N_SURFACES  # the watchdog has put them at neutral: carry on from there
+                run.record.status = "complete"
+                self._next_segment(t)
+
+    def _still(self, seg: Segment) -> bool:
+        return self._stand_at(seg.alpha_deg)
+
+    def _start_settle(self, t: float) -> None:
+        assert self.run is not None
+        self.phase = "settle"
+        self.run.phase_t0 = t
+
+    def _resettle(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        run.record.resettles += 1
+        run.record.t_hold_start = None
+        run.record.t_hold_end = None
+        if self.stand is not None and not self._stand_at(run.segment.alpha_deg) and self.stand.idle:
+            self._say(f"{run.run} segment {run.index}: the stand moved off alpha; going back")
+            self._go_alpha(t)
+            return
+        self._start_settle(t)
+
+    def _next_segment(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        if run.index + 1 >= len(run.segments):
+            self._finish_run("complete", t)
+            return
+        run.index += 1
+        self._enter_segment(t)
+
+    def _pause(self, reason: str) -> None:
+        assert self.run is not None and self.devices is not None
+        self.run.resume_phase = self.phase
+        self.paused, self.pause_reason = True, reason
+        if self.phase == "alpha" and self.stand is not None and not self.stand.idle:
+            self.devices.stand.stop()
+        self._say(f"{self.run.run} PAUSED: {reason}")
+
+    def _resume(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        self.paused, self.pause_reason = False, ""
+        self.target = list(run.segment.deg)  # "Neutral" may have changed them
+        self._say(f"{run.run} resumed")
+        if run.resume_phase == "alpha" or not self._stand_at(run.segment.alpha_deg):
+            self._go_alpha(t)
+        elif run.resume_phase == "ramp" or self.cmd != self.target:
+            self._start_ramp(t)  # from wherever the surfaces are now
+        else:
+            run.record.t_hold_start = None
+            run.record.t_hold_end = None
+            self._start_settle(t)  # the hold starts again: the pause broke it
+
+    def _ramp_home(self, t: float) -> None:
+        """Between runs: surfaces back to neutral at RAMP_DEG_S."""
+        step = RAMP_DEG_S * TICK_DT_S
+        self.cmd = [c - max(-step, min(step, c)) for c in self.cmd]
+        self.target = [0.0] * N_SURFACES
+        if all(c == 0.0 for c in self.cmd):
+            self.phase = "idle"
+
+    def _finish_run(self, status: str, t: float) -> None:
+        run = self.run
+        assert run is not None
+        run.status, run.t_end = status, t
+        if run.records and run.record.status == "incomplete" and status == "complete":
+            run.record.status = "complete"
+        self._write_meta(t)
+        self._write_segments()
+        self._say(f"run {run.run} {status}: {sum(r.status == 'complete' for r in run.records)} of "
+                  f"{len(run.segments)} segments complete")
+        self.run = None
+        self.paused, self.pause_reason = False, ""
+        self.phase = "return"
+
+    # ---- run files --------------------------------------------------------------------------------------------------
+
+    def _write_segments(self) -> None:
+        run = self.run
+        assert run is not None
+        table = pl.DataFrame([r.__dict__ for r in run.records], schema={
+            "segment": pl.Int32, "label": pl.String, "t_start": pl.Float64, "t_alpha_done": pl.Float64,
+            "t_ramp_done": pl.Float64, "t_hold_start": pl.Float64, "t_hold_end": pl.Float64, "resettles": pl.Int32,
+            "status": pl.String,
+        })
+        targets = to_frame(run.segments).select("segment", "mode", "alpha_deg", *SURFACE_COLUMNS, "settle_s", "hold_s")
+        path = self.paths.run_dir(run.run) / "segments.parquet"
+        table.join(targets.cast({"segment": pl.Int32}), on="segment", how="left").write_parquet(tmp_path(path))
+        replace(tmp_path(path), path)
+
+    def _write_meta(self, t: float) -> None:
+        run = self.run
+        assert run is not None
+        steady = [r for r in self.run_ticks if r["steady"]]
+
+        def stat(key: str, fn: Callable[[np.ndarray], float]) -> float | None:
+            values = np.array([r[key] for r in steady if r[key] is not None], dtype=float)
+            values = values[np.isfinite(values)]
+            return float(fn(values)) if len(values) else None
+
+        rho = None
+        if run.inputs.temp_c is not None and run.inputs.p_atm_pa is not None:
+            rho = run.inputs.p_atm_pa / (287.05 * (run.inputs.temp_c + 273.15))
+        meta = {
+            "run": run.run, "plan_id": run.plan_id, "plan_file": str(self.paths.plan_file),
+            "attempt": run.attempt, "status": run.status,
+            "session": self.session,
+            "t_start": run.t_start, "t_end": run.t_end if run.t_end is not None else t,
+            "start_time": (self.started_utc + timedelta(seconds=run.t_start)).isoformat(),
+            "end_time": None if run.t_end is None else (self.started_utc + timedelta(seconds=run.t_end)).isoformat(),
+            "tick_dt_s": TICK_DT_S, "n_ticks": len(self.run_ticks),
+            "n_segments": len(run.segments),
+            "n_complete": sum(r.status == "complete" for r in run.records),
+            "speed_m_s_planned": run.segments[0].speed_m_s,
+            "q_mean_pa": stat("q", np.mean), "q_std_pa": stat("q", np.std),
+            "alpha_mean_deg": stat("alpha", np.mean), "alpha_std_deg": stat("alpha", np.std),
+            "temp_c": run.inputs.temp_c, "p_atm_pa": run.inputs.p_atm_pa, "rho_kg_m3": rho,
+            "p_ref_pa": None,  # TODO: what the transducers' reference side connects to
+            "alpha_offset_deg": None,  # TODO: measured on the day
+            "loadcell_cal_file": None, "tap_cal_file": None,  # TODO: which files
+            "tap_layout": file_hash(TAP_LAYOUT_FILE),
+            "devices": self.specs,
+            "rig_params": CONFIG.rig.model_dump(mode="json"),
+            "schedule_file": str(run.schedule_file),
+            "git_commit": git_commit(),
+            "operator_notes": run.inputs.notes,
+        }
+        atomic_write_text(self.paths.run_dir(run.run) / "meta.json", json.dumps(meta, indent=2))
+
+    # ---- tick row and snapshot --------------------------------------------------------------------------------------
+
+    def _tick_row(self, t: float, frames: dict[str, pl.DataFrame]) -> dict[str, Any]:
+        run = self.run
+        seg = run.segment if run else None
+        stand = self.stand
+        row: dict[str, Any] = {
+            "tick": self.tick, "t": t, "late_ms": self.clock.last_lateness * 1000,
+            **self._conditions(),
+            "label": seg.label if seg else None,
+            "alpha_target": self.alpha_target,
+            "alpha": stand.aoa_deg if stand else None,
+            "stand_state": stand.state if stand else None,
+            "stand_homed": stand.homed if stand else None,
+            "pcb_samples": frames["pcb"].height if "pcb" in frames else 0,
+            "daq_samples": frames["daq"].height if "daq" in frames else 0,
+            **{f"cmd_{k:02d}": c for k, c in enumerate(self.cmd)},
+            **{f"target_{k:02d}": c for k, c in enumerate(self.target)},
+        }
+        means_daq = column_means(frames.get("daq"))
+        means_pcb = column_means(frames.get("pcb"))
+        row["q"] = means_daq.get("q")
+        row["temp_c"] = means_daq.get("temp_c")
+        for c in LOAD_COLUMNS:
+            row[c] = means_daq.get(c)
+        for c in TAP_COLUMNS:
+            row[c] = means_pcb.get(c)
+        return row
+
+    def _publish(self, t: float, row: dict[str, Any]) -> None:
+        taps = [row[c] for c in TAP_COLUMNS if row[c] is not None]
+        nan = math.nan
+        self.plot.append((t, row["alpha"] if row["alpha"] is not None else nan, self.alpha_target,
+                          1.0 if row["steady"] else 0.0, row["fz"] if row["fz"] is not None else nan,
+                          row["my"] if row["my"] is not None else nan, row["q"] if row["q"] is not None else nan,
+                          float(np.mean(taps)) if taps else nan, *self.cmd))
+        if self.tick % 5:  # the UI polls at ~10 Hz: a fresh snapshot every 50 ms is plenty
+            return
+        array = np.array(self.plot, dtype=float)
+        names = ["t", "alpha", "alpha_target", "steady", "fz", "my", "q", "taps_mean"]
+        plot = {n: array[:, i] for i, n in enumerate(names)}
+        plot["cmd"] = array[:, len(names):]
+        run = self.run
+        left = math.nan
+        if run is not None and not self.paused and self.phase in ("settle", "hold", "no_commands"):
+            span = run.segment.settle_s if self.phase == "settle" else run.segment.hold_s
+            left = max(0.0, span - (t - run.phase_t0))
+        assert self.devices is not None
+        messages = list(self.messages)
+        if self.writer is not None and self.writer.error:
+            messages.append(f"WRITE ERROR: {self.writer.error}")
+        snapshot = Snapshot(
+            session=self.session, t=t, phase=self.phase, paused=self.paused, pause_reason=self.pause_reason,
+            run=run.run if run else "", plan_id=run.plan_id if run else "",
+            segment=run.index if run else -1, n_segments=len(run.segments) if run else 0,
+            label=run.segment.label if run else "", phase_left_s=left, alpha_target=self.alpha_target,
+            stand=self.stand, stand_log=self.devices.stand.log(), health=self.health(t), cmd=list(self.cmd),
+            target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
+        )
+        with self._lock:
+            self._snapshot = snapshot
+
+    def _say(self, text: str) -> None:
+        self.messages.append(f"{datetime.now():%H:%M:%S}  {text}")
+
+
+def column_means(frame: pl.DataFrame | None) -> dict[str, float]:
+    """Mean of every float column but t (cheaper than polars' per-column mean at 100 Hz)."""
+    if frame is None:
+        return {}
+    columns = [c for c, dtype in frame.schema.items() if c != "t" and dtype.is_float()]
+    values = frame.select(columns).to_numpy().mean(axis=0)
+    return dict(zip(columns, values.tolist(), strict=True))
+
+
+def git_commit() -> str | None:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=5)
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() + ("-dirty" if dirty.stdout.strip() else "") if out.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def file_hash(path: Path) -> str | None:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else None

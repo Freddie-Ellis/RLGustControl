@@ -171,7 +171,7 @@ def plot_map(maps: pl.DataFrame, name: str, confirmed: pl.DataFrame, original: p
             ax = axes[row, col]
             skin = maps.filter(pl.col("surface") == surface)
             points = ax.scatter(skin["y"].to_numpy(), skin["x"].to_numpy(), c=skin[column].clip(0, 1).to_numpy(),
-                                cmap="viridis", vmin=0, vmax=1, marker="s", s=4, linewidths=0)
+                                cmap="viridis", vmin=0, vmax=1, marker="s", s=14, linewidths=0)
             ax.plot([hinge.p1[1] * scale, hinge.p2[1] * scale], [hinge.p1[0] * scale, hinge.p2[0] * scale],
                     color="tab:red", lw=2)
             for taps, style in [(original, {"marker": "x", "c": "0.6", "s": 25, "linewidths": 1.0}),

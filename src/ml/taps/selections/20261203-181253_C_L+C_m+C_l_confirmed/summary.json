@@ -24,44 +24,44 @@
   "cad_origin_ahead_of_cfd_m": 0.0197,
   "left_out_not_on_fixed_wing": [],
   "groups": {
-    "LEV": 20,
-    "greedy": 16,
-    "actuator": 12
+    "actuator": 16,
+    "LEV": 16,
+    "greedy": 16
   },
   "folds": 5,
   "cross_validated_rms_error_over_std": {
     "confirmed": {
       "C_L": {
-        "after_LEV_20_taps": 0.1639326011591144,
-        "after_greedy_36_taps": 0.11428231540238043,
-        "after_actuator_48_taps": 0.08590516469901001
+        "after_actuator_16_taps": 0.2335255478438306,
+        "after_LEV_32_taps": 0.110366197681885,
+        "after_greedy_48_taps": 0.08526504492176883
       },
       "C_m": {
-        "after_LEV_20_taps": 0.39137668402818465,
-        "after_greedy_36_taps": 0.288954009779178,
-        "after_actuator_48_taps": 0.29411282479257395
+        "after_actuator_16_taps": 0.46675563718805724,
+        "after_LEV_32_taps": 0.3060607564152509,
+        "after_greedy_48_taps": 0.29287601271574865
       },
       "C_l": {
-        "after_LEV_20_taps": 0.3571404263817021,
-        "after_greedy_36_taps": 0.25123224991607673,
-        "after_actuator_48_taps": 0.2590624530529931
+        "after_actuator_16_taps": 0.3599958298496168,
+        "after_LEV_32_taps": 0.2646101090848694,
+        "after_greedy_48_taps": 0.2529007579419002
       }
     },
     "original": {
       "C_L": {
-        "after_LEV_20_taps": 0.2680834159140012,
-        "after_greedy_36_taps": 0.08732192008708997,
-        "after_actuator_48_taps": 0.09140032109746297
+        "after_LEV_20_taps": 0.26531571627094686,
+        "after_greedy_36_taps": 0.08815710904705479,
+        "after_actuator_48_taps": 0.09053691677460768
       },
       "C_m": {
-        "after_LEV_20_taps": 0.4247873152241148,
-        "after_greedy_36_taps": 0.24580294181260262,
-        "after_actuator_48_taps": 0.2531140932148718
+        "after_LEV_20_taps": 0.42121091780362724,
+        "after_greedy_36_taps": 0.24439389130717756,
+        "after_actuator_48_taps": 0.2503682626971239
       },
       "C_l": {
-        "after_LEV_20_taps": 0.4266224801619162,
-        "after_greedy_36_taps": 0.23242603244512489,
-        "after_actuator_48_taps": 0.25605876013915113
+        "after_LEV_20_taps": 0.4294198307246867,
+        "after_greedy_36_taps": 0.23361507007103138,
+        "after_actuator_48_taps": 0.2559872146699987
       }
     }
   }

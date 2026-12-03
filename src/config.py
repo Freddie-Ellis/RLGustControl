@@ -34,6 +34,9 @@ class RigParams(BaseModel):
     splitter_span_m: tuple[float, float] = (0.05, 0.23)  # |y| range
     splitter_trailing_edge_x_m: float = 0.372
     max_tap_behind_splitter_m: float = 0.035
+    # The main CAD's origin is the forward tip of the fuselage, this far ahead of the CFD origin: CAD x = CFD x + this.
+    # y and z are the same in both. Used to read tap positions back from the CAD (src/ml/taps/confirmed_taps.py).
+    cad_origin_ahead_of_cfd_m: float = 0.0197  # TODO: confirm; the tap sheet converts back with 19.97 mm in places
     # Reference geometry: the 6-axis load cell's forces and moments -> coefficients, as the CFD defines them
     # (src/cfd/solve_report.py): forces over q S, pitch over q S c, roll and yaw over q S b. The dynamic pressure q
     # and the angle of attack change as the tunnel runs, so they are not constants here: the wind tunnel gives them

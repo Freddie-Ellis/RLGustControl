@@ -9,9 +9,11 @@ from src.config import CONFIG
 from src.ui.tabs.cfd_tab import CfdTab
 from src.ui.tabs.compare_tab import CompareTab
 from src.ui.tabs.rollout_tab import RolloutTab
+from src.ui.tabs.run_check_tab import RunCheckTab
 from src.ui.tabs.runs_tab import RunsTab
 from src.ui.tabs.session_tab import SessionTab
 from src.ui.tabs.train_tab import TrainTab
+from src.ui.tabs.run_check_tab import RunCheckTab
 from src.ui.tabs.tunnel_tab import TunnelTab
 
 
@@ -28,6 +30,8 @@ class MainWindow(QMainWindow):
         self.compare = CompareTab()
         self.cfd = CfdTab()
         self.tunnel = TunnelTab()
+        self.run_check = RunCheckTab()
+        self.run_check = RunCheckTab()
         self.profiler: cProfile.Profile | None = None  # a profile of the UI being taken now, if any
 
         self.profile_shortcut = QShortcut("Ctrl+Shift+P", self)
@@ -41,6 +45,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.compare, "Compare")
         self.tabs.addTab(self.cfd, "CFD")
         self.tabs.addTab(self.tunnel, "Wind Tunnel Test")
+        self.tabs.addTab(self.run_check, "Run Check")
+        self.tabs.addTab(self.run_check, "Run Check")
+        self.tabs.currentChanged.connect(lambda _: self.tabs.currentWidget() is self.run_check and self.run_check.refresh())
         self.setCentralWidget(self.tabs)
 
         self.runs.replay_requested.connect(self._replay)

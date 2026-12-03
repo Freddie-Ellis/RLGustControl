@@ -2,8 +2,8 @@
 
     stand   the alpha stand: the Arduino linear actuator (src/hw/linactuator), USB serial. Streams status lines
             (ST,...) once the recorder sends 'r <ms>'; takes an angle, 'x' (stop) and 'h' (home)
-    pcb     the team's PCB, USB-C: the 48 tap pressures in, the 12 servo commands out
-            TODO: its message format; only the mock exists until the board arrives
+    pcb     the team's PCB (ESP32-S3, firmware src/hw/pcb), native USB: the 12 servo commands out (pulse widths,
+            from CONFIG.rig's servo calibration), its status lines in; the 48 tap pressures in once wired (TODO)
     daq     the load cell (6 bridges), maybe q and air temperature
             TODO: make, model and driver (photos pending); only the mock exists
 
@@ -33,10 +33,16 @@ type Clock = Callable[[], float]
 
 STAND_BAUD: int = 115200
 STAND_STATUS_MS: int = 50  # the stand's status stream period (firmware 'r <ms>')
+PCB_BAUD: int = 115200  # native USB ignores it
+PCB_STATUS_MS: int = 20  # the PCB's status stream period (firmware 'r <ms>'): its heartbeat until the taps stream
+SERVO_COLUMNS: list[str] = [f"us_{k:02d}" for k in range(CONFIG.rig.n_surfaces)]
+PCB_SCHEMA: dict[str, Any] = {"t": pl.Float64, "ms": pl.UInt32, "armed": pl.Boolean, "watchdog_trips": pl.UInt32,
+                              "enabled": pl.Boolean, **dict.fromkeys(SERVO_COLUMNS, pl.UInt16)}
 STAND_LOG_LINES: int = 200  # the stand's other output (messages, faults) kept for the UI
 MOCK_STAND_DEG_S: float = 2.0  # TODO: the real stand's speed, from a timed move. Mock only
 MOCK_DAQ_Q_PA: float = 240.0  # mock tunnel q: about 20 m/s. Mock only
 MOCK_TEMP_C: float = 20.0
+MOCK_POLL_GAP_S: float = 0.004  # drains closer than this after a simulation share it (same tick)
 MOCK_RATE_HZ: float = 500.0  # mock PCB and DAQ rate: the mock simulates each sample in Python, 1 kHz costs a third of a tick
 
 LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]
@@ -80,6 +86,9 @@ class Pcb(Device, Protocol):
         """Every servo [n_surfaces], in degrees. Sent every control tick: the PCB's watchdog needs it."""
         ...
     def neutral(self) -> None: ...
+    def log(self) -> list[str]:
+        """Its recent non-status output, oldest first."""
+        ...
 
 
 def serial_ports() -> list[str]:
@@ -225,6 +234,197 @@ class MockStand:
         pass
 
 
+# ---- PCB -------------------------------------------------------------------------------------------------------------
+
+def parse_pcb_status(line: str, t: float) -> tuple[Any, ...] | None:
+    """'PCB,<ms>,<armed>,<trips>,<enabled>,<us0>,...,<us11>' -> a PCB_SCHEMA row, or None if it is not one."""
+    parts = line.strip().split(",")
+    if len(parts) != 5 + len(SERVO_COLUMNS) or parts[0] != "PCB":
+        return None
+    try:
+        return (t, int(parts[1]), parts[2] == "1", int(parts[3]), parts[4] == "1", *(int(u) for u in parts[5:]))
+    except ValueError:
+        return None
+
+
+PCB_HEAL_S: tuple[float, float, float, float] = (1.0, 3.0, 6.0, 15.0)  # quiet this long: ask to stream again,
+# reopen the port, reset the board, give up and say so. The S3's native USB serial can go deaf (seen 3 Dec 2026,
+# probably Windows suspending the idle device); a reopen or a reset brings it back.
+PCB_RESET_USB_ID: tuple[int, int] = (0x1A86, 0x55D3)  # the dev kit's CH343 port (VID, PID): its RTS line resets the ESP32
+PCB_BOOT_S: float = 3.0  # after a reset the native USB port disappears and comes back
+
+
+def pcb_reset_port() -> str | None:
+    """The dev kit's CH343 serial port (COM9 here), whose RTS resets the ESP32, or None if not plugged in."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return None
+    for port in list_ports.comports():
+        if (port.vid, port.pid) == PCB_RESET_USB_ID:
+            return str(port.device)
+    return None
+
+
+def reset_pcb_board() -> str:
+    """Reset the ESP32 through the CH343 port's RTS line, like its RST button. Every servo goes to neutral as it
+    boots. Returns what happened, for the log."""
+    import serial
+
+    port = pcb_reset_port()
+    if port is None:
+        return "no CH343 port found to reset the PCB through: press the dev kit's RST button"
+    with serial.Serial(port, 115200, timeout=0.2) as line:
+        line.dtr = False  # IO0 high: boot the app, not the bootloader
+        line.rts = True  # EN low: in reset
+        time.sleep(0.15)
+        line.rts = False
+    return f"PCB reset through {port}"
+
+
+class SerialPcb:
+    """The PCB over USB serial: servo pulse widths out every tick, its status lines in (timestamped on arrival).
+
+    Heals itself: if the status lines stop, it asks for them again, then reopens the port, then resets the board
+    (PCB_HEAL_S), logging each step to the PCB log pane. The recorder pauses any run meanwhile (the stream stalls)."""
+
+    def __init__(self, port: str, clock: Clock) -> None:
+        import serial  # only needed with the real PCB
+
+        self._serial_module = serial
+        self.port = port
+        self.clock = clock
+        self._lock = threading.Lock()  # rows and log
+        self._io = threading.Lock()  # the port: writes from the tick, reopen from the reader
+        self._rows: list[tuple[Any, ...]] = []
+        self._log: deque[str] = deque(maxlen=STAND_LOG_LINES)
+        self._serial = self._open()
+        self._last_line = clock()
+        self._stage = 0  # how far the healing has gone since the last line
+        self._running = True
+        self._thread = threading.Thread(target=self._read, name="pcb-serial", daemon=True)
+        self._thread.start()
+        self._hello()
+
+    def _open(self) -> Any:
+        port = self._serial_module.Serial()
+        port.port = self.port
+        port.baudrate = PCB_BAUD
+        port.timeout = 0.1
+        port.write_timeout = 0.05  # a stuck port must not stall the 100 Hz tick for long
+        port.dtr = False  # the ESP32-S3's USB resets on some DTR/RTS sequences
+        port.rts = False
+        port.open()
+        return port
+
+    def _reopen(self) -> bool:
+        with self._io:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            try:
+                self._serial = self._open()
+            except Exception as error:
+                self._note(f"reopening {self.port} failed: {error}")
+                return False
+        self._hello()
+        return True
+
+    def _hello(self) -> None:
+        """Neutral pulses and the status stream: sent on connecting, after a reopen and after the board restarts."""
+        self._send("N " + " ".join(str(u) for u in CONFIG.rig.servo_us([0.0] * CONFIG.rig.n_surfaces)))
+        self._send(f"r {PCB_STATUS_MS}")
+
+    def _note(self, text: str) -> None:
+        with self._lock:
+            self._log.append(f"{self.clock():9.2f}  [recorder] {text}")
+
+    def _send(self, text: str) -> None:
+        with self._io:
+            try:
+                self._serial.write((text + "\n").encode("ascii"))
+            except Exception as error:  # unplugged or stuck: the missing status lines show it and pause any run
+                with self._lock:
+                    self._log.append(f"[recorder] PCB write failed: {error}")
+
+    def _read(self) -> None:
+        while self._running:
+            try:
+                raw = self._serial.readline()
+            except Exception as error:  # the port went away (unplugged, board resetting): heal() reopens it
+                raw = b""
+                if self._stage == 0:
+                    self._note(f"PCB read failed: {error}")
+                time.sleep(0.2)
+            if raw:
+                t = self.clock()
+                self._last_line = t
+                if self._stage:
+                    self._note("PCB answering again")
+                self._stage = 0
+                line = raw.decode("ascii", errors="replace").strip()
+                row = parse_pcb_status(line, t)
+                with self._lock:
+                    if row is not None:
+                        self._rows.append(row)
+                    else:
+                        self._log.append(f"{t:9.2f}  {line}")
+                if line.startswith("=== PCB servo controller"):  # it restarted: neutral and stream are reset
+                    self._hello()
+            self._heal()
+
+    def _heal(self) -> None:
+        quiet = self.clock() - self._last_line
+        ask, reopen, reset, give_up = PCB_HEAL_S
+        if self._stage == 0 and quiet > ask:
+            self._note(f"PCB quiet {quiet:.1f} s: asking for its status stream again")
+            self._send(f"r {PCB_STATUS_MS}")
+            self._stage = 1
+        elif self._stage == 1 and quiet > reopen:
+            self._note(f"PCB still quiet: reopening {self.port}")
+            self._reopen()
+            self._stage = 2
+        elif self._stage == 2 and quiet > reset:
+            self._note("PCB still quiet: " + self.reset())
+            self._stage = 3
+        elif self._stage == 3 and quiet > give_up:
+            self._note("PCB not answering after a reset: check its USB cable, press RST, or restart recording")
+            self._stage = 4
+
+    def reset(self) -> str:
+        """Reset the board (servos to neutral) and reconnect once it is back. Returns what happened."""
+        try:
+            message = reset_pcb_board()
+        except Exception as error:
+            return f"reset failed: {error}"
+        time.sleep(PCB_BOOT_S)
+        return message + ("; reconnected" if self._reopen() else "; not back yet, will keep trying")
+
+    def drain(self) -> pl.DataFrame | None:
+        with self._lock:
+            rows, self._rows = self._rows, []
+        return pl.DataFrame(rows, schema=PCB_SCHEMA, orient="row") if rows else None
+
+    def command(self, deg: list[float]) -> None:
+        self._send("U " + " ".join(str(u) for u in CONFIG.rig.servo_us(deg)))
+
+    def neutral(self) -> None:
+        self.command([0.0] * CONFIG.rig.n_surfaces)
+
+    def log(self) -> list[str]:
+        with self._lock:
+            return list(self._log)
+
+    def close(self) -> None:
+        self.neutral()
+        self._send("r 0")  # stop the status stream: nobody reads it once the port is closed
+        self._running = False
+        self._thread.join(timeout=1.0)
+        with self._io:
+            self._serial.close()
+
+
 # ---- PCB and DAQ mocks (one simulated rig feeds both) ----------------------------------------------------------------
 
 class MockRig:
@@ -236,12 +436,14 @@ class MockRig:
         self.stand = stand
         self.io = MockTunnelIO(CONFIG.rig, MockTunnelParams(q_pa=MOCK_DAQ_Q_PA, alpha_deg=0.0, daq_rate_hz=MOCK_RATE_HZ))
         self.offset = clock()  # the mock's own time starts now
+        self._polled = -1.0
         self.taps: list[pl.DataFrame] = []
         self.loads: list[pl.DataFrame] = []
 
     def poll(self) -> None:
-        """Simulate up to now. The mock PCB calls it (the recorder drains the PCB first); the mock DAQ takes its
-        share of the same samples."""
+        """Simulate up to now, once per control tick however many mock devices ask (each drain calls it)."""
+        if self.clock() - self._polled < MOCK_POLL_GAP_S:
+            return
         if self.stand is not None:
             self.io.params.alpha_deg = self.stand.aoa
         block = self.io.read_block()
@@ -253,6 +455,7 @@ class MockRig:
         extra = np.column_stack([np.full(m, block.q), np.full(m, MOCK_TEMP_C)]).astype(np.float32)
         loads = np.hstack([block.loads.numpy(), extra])
         self.loads.append(pl.from_numpy(loads, schema=[*LOAD_COLUMNS, "q", "temp_c"]).insert_column(0, t))
+        self._polled = self.clock()  # from the end: the next device's drain in this tick comes straight after
 
 
 class MockPcb:
@@ -270,6 +473,9 @@ class MockPcb:
     def neutral(self) -> None:
         self.rig.io.safe_state()
 
+    def log(self) -> list[str]:
+        return []
+
     def close(self) -> None:
         self.rig.io.close()
 
@@ -279,6 +485,7 @@ class MockDaq:
         self.rig = rig
 
     def drain(self) -> pl.DataFrame | None:
+        self.rig.poll()
         frames, self.rig.loads = self.rig.loads, []
         return pl.concat(frames) if frames else None
 
@@ -288,11 +495,45 @@ class MockDaq:
 
 # ---- Opening devices from specs -------------------------------------------------------------------------------------
 
+OFF: str = "off"
+MOCK: str = "mock"
+
+
+class OffDevice:
+    """A device that is not in use: sends nothing, ignores every command. The recorder knows it is off (Devices.on),
+    so it is never counted as dropped out and nothing is made up in its place."""
+
+    def drain(self) -> pl.DataFrame | None:
+        return None
+
+    def go_to(self, deg: float) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def home(self) -> None:
+        pass
+
+    def command(self, deg: list[float]) -> None:
+        pass
+
+    def neutral(self) -> None:
+        pass
+
+    def log(self) -> list[str]:
+        return ["(off)"]
+
+    def close(self) -> None:
+        pass
+
+
 @dataclass
 class Devices:
     stand: Stand
     pcb: Pcb
     daq: Device
+    on: dict[str, bool]  # which of stand, pcb, daq are in use (not OFF)
 
     def close(self) -> None:
         for device in (self.pcb, self.daq, self.stand):
@@ -303,12 +544,15 @@ class Devices:
 
 
 def open_devices(stand: str, pcb: str, daq: str, clock: Clock) -> Devices:
-    """Each spec is "mock" or a serial port. The PCB and DAQ mocks share one simulated rig."""
-    the_stand: Stand = MockStand(clock) if stand == "mock" else SerialStand(stand, clock)
-    rig = MockRig(clock, the_stand if isinstance(the_stand, MockStand) else None) if "mock" in (pcb, daq) else None
-    if pcb != "mock":
-        raise NotImplementedError("the real PCB's protocol is not written yet (TODO once the board arrives): use mock")
-    if daq != "mock":
-        raise NotImplementedError("the real DAQ driver is not written yet (TODO: make and model): use mock")
-    assert rig is not None
-    return Devices(stand=the_stand, pcb=MockPcb(rig), daq=MockDaq(rig))
+    """Each spec is "off", "mock" or a serial port; they mix freely (e.g. the real PCB with the stand and DAQ off). The
+    PCB and DAQ mocks share one simulated rig."""
+    if daq not in (OFF, MOCK):
+        raise NotImplementedError("the real DAQ (NI USB-6251) driver is not written yet: use mock or off")
+    the_stand: Stand = (OffDevice() if stand == OFF else MockStand(clock) if stand == MOCK  # type: ignore[assignment]
+                        else SerialStand(stand, clock))
+    rig = MockRig(clock, the_stand if isinstance(the_stand, MockStand) else None) if MOCK in (pcb, daq) else None
+    the_pcb: Pcb = (OffDevice() if pcb == OFF else MockPcb(rig) if pcb == MOCK  # type: ignore[assignment,arg-type]
+                    else SerialPcb(pcb, clock))
+    the_daq: Device = OffDevice() if daq == OFF else MockDaq(rig)  # type: ignore[arg-type]
+    return Devices(stand=the_stand, pcb=the_pcb, daq=the_daq,
+                   on={"stand": stand != OFF, "pcb": pcb != OFF, "daq": daq != OFF})

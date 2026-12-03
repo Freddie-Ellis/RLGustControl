@@ -11,7 +11,7 @@
 #     BATCHES   glob of the batch folders in the runs dir to use (default batch3_*: the runs the selections used)
 #     DATA_DIR  where the extracted data goes (default on scratch, ~6 MB per run); runs already there are skipped
 #
-# Writes src/ml/taps/selections/<YYYYmmdd-HHMMSS>_C_L+C_D+C_Y+C_l+C_m+C_n_confirmed/ in the repo: download that.
+# Writes src/ml/taps/selections/<YYYYmmdd-HHMMSS>_C_L+C_m+C_l_confirmed/ in the repo (lift, pitch, roll): download that.
 
 #SBATCH --job-name=confirmed_taps
 #SBATCH --nodes=1

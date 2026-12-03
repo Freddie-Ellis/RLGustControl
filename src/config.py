@@ -58,10 +58,36 @@ class RigParams(BaseModel):
             data = {k: v for k, v in data.items() if k not in ("q_inf", "alpha_deg")}
         return data
 
+    # MG90S-class servos on the Kestrel master board (firmware src/hw/pcb), per surface in surface order:
+    # pulse width = neutral_us + us_per_deg * deflection. A negative us_per_deg turns a servo mounted the other way
+    # round. Nominal (board guide): 1500 us centre, 1000 / 2000 us = -+90 deg. TODO: trim each neutral and measure each
+    # scale on the model, through its linkage.
+    servo_neutral_us: tuple[int, ...] = (1500,) * 12
+    servo_us_per_deg: tuple[float, ...] = (500 / 90,) * 12
+    # Header (1 = S1 ... 12 = S12) each surface's servo is plugged into. TODO: the wings are not wired yet.
+    servo_headers: tuple[int, ...] = tuple(range(1, 13))
+    servo_min_us: int = 1000  # the firmware's hard limits too: no command outside them reaches a servo
+    servo_max_us: int = 2000
+
+    def servo_us(self, deg: list[float]) -> list[int]:
+        """Surface deflections [deg], surface order -> servo pulse widths [us] in HEADER order (S1..S12), clamped to
+        the servo limits: what the PCB firmware's U command takes."""
+        by_surface = [min(max(round(n + s * d), self.servo_min_us), self.servo_max_us)
+                      for n, s, d in zip(self.servo_neutral_us, self.servo_us_per_deg, deg, strict=True)]
+        by_header = [0] * len(by_surface)
+        for surface, header in enumerate(self.servo_headers):
+            by_header[header - 1] = by_surface[surface]
+        return by_header
+
     @model_validator(mode="after")
     def _check_surfaces(self) -> Self:
         if len(self.surface_names) != self.n_surfaces:
             raise ValueError(f"{len(self.surface_names)} surface_names for {self.n_surfaces} surfaces")
+        for name in ("servo_neutral_us", "servo_us_per_deg", "servo_headers"):
+            if len(getattr(self, name)) != self.n_surfaces:
+                raise ValueError(f"{name} needs one value per surface ({self.n_surfaces})")
+        if sorted(self.servo_headers) != list(range(1, self.n_surfaces + 1)):
+            raise ValueError(f"servo_headers must use each header 1..{self.n_surfaces} once")
         for name in ("splitter_surfaces", "leading_edge_surfaces"):
             if bad := [k for k in getattr(self, name) if not 0 <= k < self.n_surfaces]:
                 raise ValueError(f"{name} {bad} are not surfaces 0..{self.n_surfaces - 1}")

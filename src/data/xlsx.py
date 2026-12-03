@@ -1,9 +1,15 @@
-"""Read a sheet of an .xlsx workbook with the standard library (an .xlsx is zipped XML), so no Excel package is needed.
+"""Read and fill in sheets of an .xlsx workbook with the standard library (an .xlsx is zipped XML), so no Excel
+package is needed.
 
 Values are what Excel last saved: a formula reads as its result. Used for the team's workbooks (the tap confirm sheet,
-the tunnel day plan's Run matrix).
+the tunnel day plan's Run matrix, the DAQ channel sheet).
+
+`write_cells` changes only the cells it is given, as text, keeping each cell's style; every other part of the workbook
+is copied byte for byte. It never overwrites a formula, and asks Excel to recalculate on open.
 """
 
+import html
+import os
 import re
 import xml.etree.ElementTree as ElementTree
 import zipfile
@@ -71,3 +77,108 @@ def _column(reference: str) -> int:
     for letter in letters.group():
         index = index * 26 + ord(letter) - ord("A") + 1
     return index - 1
+
+
+# ---- Writing --------------------------------------------------------------------------------------------------------
+
+def column_letter(index: int) -> str:
+    """0 -> 'A', 27 -> 'AB'."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def _sheet_part(book: zipfile.ZipFile, sheet: str) -> str:
+    workbook = ElementTree.fromstring(book.read("xl/workbook.xml"))
+    ids = {s.get("name"): s.get(f"{{{_XLSX['r']}}}id") for s in workbook.iter(f"{{{_XLSX['m']}}}sheet")}
+    if sheet not in ids:
+        raise ValueError(f"no sheet {sheet!r}; there are {list(ids)}")
+    rels = ElementTree.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    target = str(next(r.get("Target") for r in rels.iter(_RELS) if r.get("Id") == ids[sheet]))
+    return "xl/" + target.removeprefix("/xl/").removeprefix("xl/")
+
+
+def find_rows(path: Path, sheet: str, column: str) -> dict[str, int]:
+    """Text in `column` (e.g. "C") -> its row number (1-based), for every non-empty cell of that column."""
+    with zipfile.ZipFile(path) as book:
+        names = book.namelist()
+        strings = [] if "xl/sharedStrings.xml" not in names else [
+            "".join(t.text or "" for t in item.iter(f"{{{_XLSX['m']}}}t"))
+            for item in ElementTree.fromstring(book.read("xl/sharedStrings.xml")).findall("m:si", _XLSX)
+        ]
+        data = ElementTree.fromstring(book.read(_sheet_part(book, sheet)))
+    rows: dict[str, int] = {}
+    for cell in data.iter(f"{{{_XLSX['m']}}}c"):
+        ref = str(cell.get("r"))
+        letters = re.match(r"[A-Z]+", ref)
+        if letters is None or letters.group() != column:
+            continue
+        value = cell.find("m:v", _XLSX)
+        inline = cell.find("m:is", _XLSX)
+        text = value.text if value is not None else (
+            "".join(t.text or "" for t in inline.iter(f"{{{_XLSX['m']}}}t")) if inline is not None else None)
+        if cell.get("t") == "s" and text is not None:
+            text = strings[int(text)]
+        if text:
+            rows.setdefault(text.strip(), int(ref[letters.end():]))
+    return rows
+
+
+def write_cells(path: Path, sheet: str, cells: dict[str, str]) -> list[str]:
+    """Set each cell ("H5" -> text) of `sheet`, keeping its style. Returns the refs skipped: formula cells (never
+    overwritten) and cells in rows that do not exist. Writes a temporary copy, then replaces the file: fails if the
+    workbook is open in Excel."""
+    with zipfile.ZipFile(path) as book:
+        part = _sheet_part(book, sheet)
+        xml = book.read(part).decode("utf-8")
+        workbook = book.read("xl/workbook.xml").decode("utf-8")
+        items = [(info, book.read(info.filename)) for info in book.infolist()]
+    skipped = []
+    for ref, text in cells.items():
+        letters = re.match(r"[A-Z]+", ref)
+        assert letters is not None, ref
+        row = ref[letters.end():]
+        value = html.escape(text, quote=False)
+        existing = re.search(rf'<c r="{ref}"(?P<attrs>[^>]*?)(?:/>|>(?P<body>.*?)</c>)', xml, flags=re.S)
+        if existing is not None:
+            if "<f" in (existing.group("body") or ""):
+                skipped.append(ref)
+                continue
+            style = re.search(r'\ss="(\d+)"', existing.group("attrs"))
+            new = (f'<c r="{ref}"{f' s="{style.group(1)}"' if style else ""} t="inlineStr">'
+                   f'<is><t xml:space="preserve">{value}</t></is></c>')
+            xml = xml[:existing.start()] + new + xml[existing.end():]
+            continue
+        row_match = re.search(rf'<row r="{row}"[^>]*?(?:/>|>(?P<body>.*?)</row>)', xml, flags=re.S)
+        if row_match is None:
+            skipped.append(ref)
+            continue
+        new = f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{value}</t></is></c>'
+        if row_match.group("body") is None:  # an empty <row .../>
+            opened = row_match.group(0)[:-2] + ">"
+            xml = xml[:row_match.start()] + opened + new + "</row>" + xml[row_match.end():]
+            continue
+        # insert in column order among the row's cells
+        target = _column(ref)
+        body_start = row_match.start("body")
+        insert_at = row_match.end("body")
+        for cell in re.finditer(r'<c r="([A-Z]+)\d+"', row_match.group("body")):
+            if _column(cell.group(1) + row) > target:
+                insert_at = body_start + cell.start()
+                break
+        xml = xml[:insert_at] + new + xml[insert_at:]
+    if 'fullCalcOnLoad="1"' not in workbook:
+        workbook = re.sub(r"<calcPr([^>]*?)/>", r'<calcPr\1 fullCalcOnLoad="1"/>', workbook)
+    tmp = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+        for info, data in items:
+            if info.filename == part:
+                data = xml.encode("utf-8")
+            elif info.filename == "xl/workbook.xml":
+                data = workbook.encode("utf-8")
+            out.writestr(info, data)
+    os.replace(tmp, path)
+    return skipped

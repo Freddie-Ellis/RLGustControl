@@ -1,0 +1,172 @@
+"""Quick checks of one recorded tunnel run: is the data good enough to keep, or does the run need a retake?
+
+    python -m src.data.tunnel_check B13         print the checks of B13 (the Run Check tab shows them with plots)
+
+Everything comes from the run's slice of the continuous streams (src/data/tunnel.py). A check is ok (True), a
+problem (False), or not applicable (None: e.g. no stand with the stand off). Thresholds are module constants.
+"""
+
+import argparse
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+
+from src.config import CONFIG, RigParams
+from src.data.tunnel import meta, run_stream, segments, steady_points
+from src.hw.tunnel.day import DayPaths
+
+MARGIN_S: float = 2.0  # stream data kept either side of the run, to see its start and end
+STREAM_GAP_S: dict[str, float] = {"pcb": 0.1, "daq": 0.05, "stand": 0.25}  # a longer silence is reported
+TICK_LATE_MS: float = 1.0  # a tick served later than this counts as late
+PULSE_TOL_US: int = 2  # the PCB's output pulse may differ from the commanded one by rounding only
+ALPHA_TOL_DEG: float = 0.2  # measured alpha within this of its target during holds
+FLAT_STD: float = 1e-6  # a channel with less spread than this over the run is stuck
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    ok: bool | None  # None: not applicable
+    detail: str
+
+
+@dataclass
+class RunCheck:
+    run: str
+    meta: dict[str, Any]
+    segments: pl.DataFrame
+    steady: pl.DataFrame
+    t0: float  # run start on the session clock: plots use t - t0
+    streams: dict[str, pl.DataFrame] = field(default_factory=dict)  # tick, pcb, daq, stand (only those recorded)
+    checks: list[Check] = field(default_factory=list)
+
+
+def _max_gap(t: pl.Series) -> float:
+    return float(t.diff().max() or 0.0) if t.len() > 1 else math.inf  # type: ignore[arg-type]
+
+
+def _rig(m: dict[str, Any]) -> RigParams:
+    """The rig as the run was recorded (its meta), so the pulse check uses the calibration of the day."""
+    try:
+        return RigParams.model_validate(m["rig_params"])
+    except Exception:
+        return CONFIG.rig
+
+
+def check_run(paths: DayPaths, run: str) -> RunCheck:
+    m = meta(paths, run)
+    result = RunCheck(run=run, meta=m, segments=segments(paths, run), steady=steady_points(paths, run),
+                      t0=float(m["t_start"]))
+    for name in ("tick", "pcb", "daq", "stand"):
+        try:
+            frame = run_stream(paths, run, name, MARGIN_S).collect().sort("t")
+        except Exception:  # no files of that stream in the session: the device was off
+            continue
+        if frame.height:
+            result.streams[name] = frame
+    add = result.checks.append
+    segs = result.segments
+    duration = float(m["t_end"]) - float(m["t_start"])  # type: ignore[arg-type]
+
+    # --- the run itself ---
+    add(Check("Run finished", m["status"] == "complete", f"{m['status']}, {duration:.0f} s"))
+    complete = segs.filter(pl.col("status") == "complete").height
+    skipped = segs.filter(pl.col("status") == "skipped").height
+    add(Check("Points complete", complete == m["n_segments"],
+              f"{complete} of {m['n_segments']} ({skipped} skipped)"))
+    resettles = int(segs["resettles"].sum() or 0)
+    add(Check("Re-settles", resettles == 0,
+              f"{resettles} (a hold was broken by movement or a dropout and restarted)" if resettles else "none"))
+
+    # --- timing ---
+    tick = result.streams.get("tick")
+    if tick is not None:
+        inside = tick.filter(pl.col("run") == run)
+        dt = inside["t"].diff().drop_nulls()
+        rate = 1 / float(dt.mean()) if dt.len() else 0.0  # type: ignore[arg-type]
+        late = int((inside["late_ms"] > TICK_LATE_MS).sum())
+        gap = float(dt.max() or 0.0) * 1000  # type: ignore[arg-type]
+        add(Check("Control tick", rate > 95 and gap < 50,
+                  f"{rate:.1f} Hz, worst gap {gap:.0f} ms, {late} ticks late (> {TICK_LATE_MS:g} ms)"))
+    for name, limit in STREAM_GAP_S.items():
+        frame = result.streams.get(name)
+        if frame is None:
+            add(Check(f"{name} stream", None, "not recorded (off)"))
+            continue
+        inside = frame.filter(pl.col("t").is_between(result.t0, result.t0 + duration))
+        gap = _max_gap(inside["t"])
+        add(Check(f"{name} stream", gap <= limit,
+                  f"{inside.height / max(duration, 1e-9):.0f} rows/s, worst gap {gap * 1000:.0f} ms"))
+
+    # --- PCB: watchdog and the pulses it really output ---
+    pcb = result.streams.get("pcb")
+    if pcb is not None and "watchdog_trips" in pcb.columns:
+        inside = pcb.filter(pl.col("run") == run)
+        trips = int(inside["watchdog_trips"].max() - inside["watchdog_trips"].min()) if inside.height else 0
+        off = int((~inside["enabled"]).sum()) if inside.height else 0
+        expect_trips = bool((segs["mode"] == "stop_commands").any()) if "mode" in segs.columns else False
+        add(Check("PCB watchdog", trips == 0 or expect_trips,
+                  f"{trips} trips during the run{' (expected: this run tests it)' if expect_trips else ''}"
+                  f"{f', outputs off in {off} status lines' if off else ''}"))
+        if tick is not None:
+            add(_pulse_check(tick, inside, _rig(m)))
+
+    # --- alpha ---
+    if tick is not None and tick["alpha"].is_not_null().any():
+        held = tick.filter(pl.col("steady"), pl.col("run") == run)
+        error = (held["alpha"] - held["alpha_target"]).abs().max() if held.height else None
+        add(Check("Alpha in holds", error is not None and float(error) <= ALPHA_TOL_DEG,  # type: ignore[arg-type]
+                  "no holds" if error is None else f"worst {float(error):.2f} deg from target"))  # type: ignore[arg-type]
+    else:
+        add(Check("Alpha in holds", None, "stand off: alpha set by hand"))
+
+    # --- sensor channels ---
+    for name, prefix in (("pcb", "tap_"), ("daq", "f"), ("daq", "m")):
+        frame = result.streams.get(name)
+        if frame is None:
+            continue
+        columns = [c for c in frame.columns if c.startswith(prefix) and frame.schema[c].is_float()]
+        if not columns:
+            continue
+        inside = frame.filter(pl.col("run") == run).select(columns)
+        bad_values = [c for c in columns if inside[c].is_null().any() or inside[c].is_nan().any()]
+        flat = [c for c in columns if float(inside[c].std() or 0.0) < FLAT_STD]  # type: ignore[arg-type]
+        label = "Taps" if prefix == "tap_" else "Load cell " + ("forces" if prefix == "f" else "moments")
+        problems = ([f"empty or NaN: {', '.join(bad_values)}"] if bad_values else []) + \
+                   ([f"flat (stuck?): {', '.join(flat)}"] if flat else [])
+        add(Check(label, not problems, "; ".join(problems) or f"{len(columns)} channels all live"))
+    if "pcb" in result.streams and not any(c.startswith("tap_") for c in result.streams["pcb"].columns):
+        add(Check("Taps", None, "the PCB sends no pressures yet"))
+    return result
+
+
+def _pulse_check(tick: pl.DataFrame, pcb: pl.DataFrame, rig: RigParams) -> Check:
+    """In steady holds, the pulse the PCB reported on each header against the one the tick's commands map to."""
+    held = tick.filter(pl.col("steady")).select("t", *[f"cmd_{k:02d}" for k in range(rig.n_surfaces)])
+    if held.is_empty() or pcb.is_empty():
+        return Check("PCB output = command", None, "no steady holds to compare")
+    joined = pcb.join_asof(held, on="t", strategy="backward", tolerance=0.05).drop_nulls("cmd_00")
+    if joined.is_empty():
+        return Check("PCB output = command", None, "no PCB status lines inside the holds")
+    commanded = np.array([rig.servo_us(row) for row in joined.select(f"cmd_{k:02d}" for k in range(rig.n_surfaces))
+                         .rows()])
+    reported = joined.select(f"us_{k:02d}" for k in range(rig.n_surfaces)).to_numpy().astype(float)
+    error = np.abs(reported - commanded).max(axis=0)
+    worst = int(error.argmax())
+    return Check("PCB output = command", float(error.max()) <= PULSE_TOL_US,
+                 f"worst {error.max():.0f} us on header S{worst + 1} over {len(joined)} status lines in holds")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Quick checks of a recorded tunnel run.")
+    parser.add_argument("run")
+    parser.add_argument("--day", type=Path, default=DayPaths().root)
+    args = parser.parse_args()
+    result = check_run(DayPaths(args.day), args.run)
+    for c in result.checks:
+        mark = "  -  " if c.ok is None else " ok  " if c.ok else "FAIL "
+        print(f"{mark}{c.name:24} {c.detail}")

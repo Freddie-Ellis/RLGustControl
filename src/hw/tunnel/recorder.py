@@ -202,6 +202,7 @@ class Snapshot:
     alpha_target: float
     stand: StandStatus | None
     stand_log: list[str]
+    pcb_log: list[str]
     health: dict[str, DeviceHealth]
     cmd: list[float]
     target: list[float]
@@ -244,7 +245,10 @@ class Recorder:
         self.clock = FixedRateClock(TICK_DT_S)
         self.messages: deque[str] = deque(maxlen=200)
         self.plot: deque[tuple[float, ...]] = deque(maxlen=int(PLOT_WINDOW_S / TICK_DT_S))
-        self.run_ticks: list[dict[str, Any]] = []  # the current run's tick rows, for its meta statistics
+        # the current run's (steady, q, alpha) per tick, for its meta statistics: three floats, not whole rows, so a
+        # long run does not fill the heap with dicts (the garbage collector's pauses grow with them)
+        self.run_ticks: list[tuple[bool, float, float]] = []
+        self.git = git_commit()  # once: git status takes ~50 ms, far too long inside the 100 Hz tick
         self._snapshot: Snapshot | None = None
 
     def now(self) -> float:
@@ -258,7 +262,7 @@ class Recorder:
         self.writer = ChunkWriter(self.folder)
         atomic_write_text(self.folder / "session.json", json.dumps({
             "session": self.session, "start_time": self.started_utc.isoformat(), "devices": self.specs,
-            "tick_dt_s": TICK_DT_S, "git_commit": git_commit(), "rig_params": CONFIG.rig.model_dump(mode="json"),
+            "tick_dt_s": TICK_DT_S, "git_commit": self.git, "rig_params": CONFIG.rig.model_dump(mode="json"),
         }, indent=2))
         self._running.set()
         self._thread = threading.Thread(target=self._loop, name="recorder", daemon=True)
@@ -297,6 +301,10 @@ class Recorder:
     def neutral(self) -> None:
         """Surfaces to neutral at once (no ramp) and pause any run."""
         self._commands.put(("neutral", ()))
+
+    def reset_pcb(self) -> None:
+        """Reset the PCB board (servos to neutral) and reconnect; pauses any run."""
+        self._commands.put(("reset_pcb", ()))
 
     def home_stand(self) -> None:
         self._commands.put(("home", ()))
@@ -350,7 +358,9 @@ class Recorder:
         row = self._tick_row(t, frames)
         self.writer.add_tick(row)
         if self.run is not None:
-            self.run_ticks.append(row)
+            nan = math.nan
+            self.run_ticks.append((bool(row["steady"]), nan if row["q"] is None else row["q"],
+                                   nan if row["alpha"] is None else row["alpha"]))
         self._publish(t, row)
         self.tick += 1
         return True
@@ -391,6 +401,8 @@ class Recorder:
     def health(self, t: float) -> dict[str, DeviceHealth]:
         out = {}
         for name, arrivals in self.arrivals.items():
+            if self.devices is not None and not self.devices.on[name]:
+                continue  # off: nothing expected from it
             while arrivals and arrivals[0][0] < t - 1.0:
                 arrivals.popleft()
             age = t - self.last_seen.get(name, -math.inf)
@@ -440,6 +452,18 @@ class Recorder:
             if run is not None and not self.paused:
                 self._pause("surfaces sent to neutral")
             self._say("surfaces to neutral")
+        elif name == "reset_pcb":
+            pcb = self.devices.pcb
+            if not hasattr(pcb, "reset"):
+                self._say("the PCB is not a real board (mock or off): nothing to reset")
+                return
+            if run is not None and not self.paused:
+                self._pause("PCB reset: servos to neutral")
+            self._say("resetting the PCB ...")
+            # ~3 s while it reboots: never inside the 100 Hz tick
+            threading.Thread(target=lambda: self._say(pcb.reset()), name="pcb-reset", daemon=True).start()
+        elif name in ("home", "stand_to") and not self.devices.on["stand"]:
+            self._say("the stand is off")
         elif name == "home":
             if run is not None and not self.paused:
                 self._say("homing is only allowed between runs or with the run paused")
@@ -506,6 +530,11 @@ class Recorder:
         self.devices.stand.go_to(alpha)
 
     def _stand_at(self, alpha: float) -> bool:
+        """The stand is idle at `alpha`. With the stand off, alpha is set by hand and always counts as reached
+        (the alpha column stays empty: nothing measured it)."""
+        assert self.devices is not None
+        if not self.devices.on["stand"]:
+            return True
         s = self.stand
         return (s is not None and s.idle and math.isfinite(s.aoa_deg) and abs(s.aoa_deg - alpha) <= ALPHA_TOL_DEG
                 and math.isfinite(s.target_deg) and abs(s.target_deg - alpha) < 0.01)
@@ -683,10 +712,12 @@ class Recorder:
     def _write_meta(self, t: float) -> None:
         run = self.run
         assert run is not None
-        steady = [r for r in self.run_ticks if r["steady"]]
+        ticks = np.array(self.run_ticks, dtype=float).reshape(-1, 3)
+        steady = ticks[ticks[:, 0] > 0]
+        column = {"q": 1, "alpha": 2}
 
         def stat(key: str, fn: Callable[[np.ndarray], float]) -> float | None:
-            values = np.array([r[key] for r in steady if r[key] is not None], dtype=float)
+            values = steady[:, column[key]]
             values = values[np.isfinite(values)]
             return float(fn(values)) if len(values) else None
 
@@ -714,7 +745,7 @@ class Recorder:
             "devices": self.specs,
             "rig_params": CONFIG.rig.model_dump(mode="json"),
             "schedule_file": str(run.schedule_file),
-            "git_commit": git_commit(),
+            "git_commit": self.git,
             "operator_notes": run.inputs.notes,
         }
         atomic_write_text(self.paths.run_dir(run.run) / "meta.json", json.dumps(meta, indent=2))
@@ -775,7 +806,7 @@ class Recorder:
             run=run.run if run else "", plan_id=run.plan_id if run else "",
             segment=run.index if run else -1, n_segments=len(run.segments) if run else 0,
             label=run.segment.label if run else "", phase_left_s=left, alpha_target=self.alpha_target,
-            stand=self.stand, stand_log=self.devices.stand.log(), health=self.health(t), cmd=list(self.cmd),
+            stand=self.stand, stand_log=self.devices.stand.log(), pcb_log=self.devices.pcb.log(), health=self.health(t), cmd=list(self.cmd),
             target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
         )
         with self._lock:
@@ -790,6 +821,8 @@ def column_means(frame: pl.DataFrame | None) -> dict[str, float]:
     if frame is None:
         return {}
     columns = [c for c, dtype in frame.schema.items() if c != "t" and dtype.is_float()]
+    if not columns:  # e.g. the PCB before its pressures are wired: status lines only
+        return {}
     values = frame.select(columns).to_numpy().mean(axis=0)
     return dict(zip(columns, values.tolist(), strict=True))
 

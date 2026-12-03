@@ -44,7 +44,7 @@ from src.config import CONFIG
 from src.data.tunnel import meta
 from src.hw.tunnel import schedule
 from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.devices import serial_ports
+from src.hw.tunnel.devices import MOCK, OFF, serial_ports
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import Recorder, RunInputs, Snapshot
 from src.ui.plotting import series_pen
@@ -53,7 +53,6 @@ POLL_MS = 100
 GOOD, BAD, WARN, IDLE = "#4caf50", "#e57373", "#ffb74d", "#9e9e9e"
 STEADY_BRUSH = (80, 200, 120, 60)
 TABLE_COLUMNS = ("Run", "Priority", "Test", "Speed", "Alpha", "Points", "~min", "Recorded")
-MOCK = "mock"
 TEST_COLUMN_PX = 220
 
 
@@ -147,6 +146,10 @@ class TunnelTab(QWidget):
         stand_row.addWidget(stand_go)
         stand_row.addWidget(self.stand_angle)
         stand_row.addWidget(stand_home)
+        pcb_reset = QPushButton("Reset PCB")
+        pcb_reset.setToolTip("Reset the ESP32 (servos go to neutral) and reconnect: use if the PCB goes silent")
+        pcb_reset.clicked.connect(lambda: self._call(lambda r: r.reset_pcb()))
+        stand_row.addWidget(pcb_reset)
 
         self.state_label = QLabel("—")
         self.state_label.setWordWrap(True)
@@ -188,9 +191,11 @@ class TunnelTab(QWidget):
         # --- bottom: messages ---
         self.messages = QPlainTextEdit(readOnly=True)
         self.stand_log = QPlainTextEdit(readOnly=True)
+        self.pcb_log = QPlainTextEdit(readOnly=True)
         logs = QTabWidget()
         logs.addTab(self.messages, "Recorder")
         logs.addTab(self.stand_log, "Stand")
+        logs.addTab(self.pcb_log, "PCB")
 
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self.plots)
@@ -230,9 +235,8 @@ class TunnelTab(QWidget):
         for box in (self.stand_port, self.pcb_port, self.daq_port):
             current = box.currentText()
             box.clear()
-            box.addItems([MOCK, *ports])
-            if current in (MOCK, *ports):
-                box.setCurrentText(current)
+            box.addItems([OFF, MOCK, *ports])
+            box.setCurrentText(current if current in (MOCK, *ports) else OFF)
 
     def _day_changed(self) -> None:
         if self.recorder is not None:
@@ -376,10 +380,11 @@ class TunnelTab(QWidget):
             for line in new:
                 self.messages.appendPlainText(line)
             self._shown_messages = list(snap.messages)
-        log = "\n".join(snap.stand_log[-100:])
-        if log != self.stand_log.toPlainText():
-            self.stand_log.setPlainText(log)
-            self.stand_log.verticalScrollBar().setValue(self.stand_log.verticalScrollBar().maximum())
+        for view, lines in ((self.stand_log, snap.stand_log), (self.pcb_log, snap.pcb_log)):
+            log = "\n".join(lines[-100:])
+            if log != view.toPlainText():
+                view.setPlainText(log)
+                view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
 
     def _show_state(self, snap: Snapshot) -> None:
         stand = snap.stand

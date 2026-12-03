@@ -203,10 +203,15 @@ def plot_comparison(confirmed: ScoredLayout, original: ScoredLayout, path: Path)
 # ---- Script ---------------------------------------------------------------------------------------------------------
 
 def main(confirm_file: Path = CONFIRM_FILE, original_file: Path = ORIGINAL_LAYOUT, loads: tuple[str, ...] = LOADS,
-         show: bool = False, data_dir: Path = CFD_DATA_DIR) -> Path:
+         show: bool = False, data_dir: Path = CFD_DATA_DIR, deflections_unknown: bool = False) -> Path:
     """Score the confirmed layout and the original against `loads` on the CFD data in `data_dir`, check its actuator
-    observability, and save it all (see the module docstring). Returns the folder."""
+    observability, and save it all (see the module docstring). Returns the folder.
+
+    With `deflections_unknown` the loads are estimated from the taps alone, so a flap's effect on them only counts as
+    explained if the taps see it (the default credits it to the known deflection)."""
     problem = tap_problem(data_dir, targets=loads)
+    if deflections_unknown:
+        problem = replace(problem, known=None, known_names=())
     reference = skin(reference_run(problem.runs), data_dir)
     original = pl.read_parquet(original_file).sort("order")
     confirmed = confirmed_layout(confirm_file, reference, original)
@@ -234,7 +239,7 @@ def main(confirm_file: Path = CONFIRM_FILE, original_file: Path = ORIGINAL_LAYOU
         print(f"{name}: cross-validated RMS error / std {errors['confirmed'][name][last]:.3f} confirmed, "
               f"{errors['original'][name][last_original]:.3f} original")
 
-    folder = selection_dir(loads, "confirmed")
+    folder = selection_dir(loads, "confirmed_deflections_unknown" if deflections_unknown else "confirmed")
     taps.write_parquet(folder / "taps.parquet")
     taps.write_csv(folder / "taps.csv")
     atomic_write_text(folder / "summary.json", json.dumps({
@@ -269,5 +274,7 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", type=Path, default=CFD_DATA_DIR,
                         help=f"extracted CFD data: runs.parquet and surface/ (default {CFD_DATA_DIR})")
     parser.add_argument("--show", action="store_true", help="also open the layout figure")
+    parser.add_argument("--deflections-unknown", action="store_true",
+                        help="estimate the loads from the taps alone: do the taps see what the flaps do to them?")
     args = parser.parse_args()
-    main(args.confirm_file, args.compare, tuple(args.loads), args.show, args.data_dir)
+    main(args.confirm_file, args.compare, tuple(args.loads), args.show, args.data_dir, args.deflections_unknown)

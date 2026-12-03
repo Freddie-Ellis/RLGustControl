@@ -22,6 +22,8 @@ Saved in selections/<YYYYmmdd-HHMMSS>_<loads>_confirmed/:
     confirmed_vs_original.png  cross-validated error of every load after each group, confirmed against original
     summary.json               those errors and the taps left out
     actuator_observability.*, actuator_signal.png   how well the confirmed taps see each actuator
+With --adopt, taps.parquet / taps.csv also replace selections/taps.parquet, the layout in use: the tunnel model is
+built to the confirm sheet, so this makes the layout everything reads the confirmed one.
 """
 
 import argparse
@@ -62,6 +64,9 @@ CONFIRM_FILE: Path = OUTPUT_DIR / "Confirm Tap locations.xlsx"
 CONFIRM_SHEET: str = "Confirm Tap locations"
 # The selection run the confirm sheet was made from
 ORIGINAL_LAYOUT: Path = OUTPUT_DIR / "20261125-155004_C_L+C_m+C_l_actuators" / "taps.parquet"
+# The layout in use (cfd_taps OUTPUT_DIR/taps.parquet). The tunnel model is built to the confirm sheet, so --adopt
+# writes the confirmed taps here
+IN_USE_LAYOUT: Path = OUTPUT_DIR / "taps.parquet"
 LOADS: tuple[str, ...] = TARGETS  # lift, roll and pitch: what the layout was chosen for
 SKIN_COLUMNS: tuple[str, ...] = ("x", "y", "z", "nx", "ny", "nz", "surface")
 
@@ -203,12 +208,15 @@ def plot_comparison(confirmed: ScoredLayout, original: ScoredLayout, path: Path)
 # ---- Script ---------------------------------------------------------------------------------------------------------
 
 def main(confirm_file: Path = CONFIRM_FILE, original_file: Path = ORIGINAL_LAYOUT, loads: tuple[str, ...] = LOADS,
-         show: bool = False, data_dir: Path = CFD_DATA_DIR, deflections_unknown: bool = False) -> Path:
+         show: bool = False, data_dir: Path = CFD_DATA_DIR, deflections_unknown: bool = False,
+         adopt: bool = False) -> Path:
     """Score the confirmed layout and the original against `loads` on the CFD data in `data_dir`, check its actuator
     observability, and save it all (see the module docstring). Returns the folder.
 
     With `deflections_unknown` the loads are estimated from the taps alone, so a flap's effect on them only counts as
-    explained if the taps see it (the default credits it to the known deflection)."""
+    explained if the taps see it (the default credits it to the known deflection). With `adopt` the confirmed taps
+    also become the layout in use (IN_USE_LAYOUT: what the tunnel recorder, the autoencoder and the wing view
+    read)."""
     problem = tap_problem(data_dir, targets=loads)
     if deflections_unknown:
         problem = replace(problem, known=None, known_names=())
@@ -257,6 +265,10 @@ def main(confirm_file: Path = CONFIRM_FILE, original_file: Path = ORIGINAL_LAYOU
     plot_layout(scored.problem, scored.layout, folder / "tap_selection.png", scored.heldout, show)
     plot_comparison(scored, baseline, folder / "confirmed_vs_original.png")
     print(f"saved {folder}")
+    if adopt:
+        taps.write_parquet(IN_USE_LAYOUT)
+        taps.write_csv(IN_USE_LAYOUT.with_suffix(".csv"))
+        print(f"adopted: {IN_USE_LAYOUT} is now the confirmed layout (download it with taps.csv and commit them)")
     print("\nHow well the confirmed taps see each actuator:")
     actuator_observability.report(taps, problem.runs, scored.tap_cp, folder)
     return folder
@@ -276,5 +288,8 @@ if __name__ == "__main__":
     parser.add_argument("--show", action="store_true", help="also open the layout figure")
     parser.add_argument("--deflections-unknown", action="store_true",
                         help="estimate the loads from the taps alone: do the taps see what the flaps do to them?")
+    parser.add_argument("--adopt", action="store_true",
+                        help=f"also make the confirmed taps the layout in use ({IN_USE_LAYOUT.name}, taps.csv)")
     args = parser.parse_args()
-    main(args.confirm_file, args.compare, tuple(args.loads), args.show, args.data_dir, args.deflections_unknown)
+    main(args.confirm_file, args.compare, tuple(args.loads), args.show, args.data_dir, args.deflections_unknown,
+         args.adopt)

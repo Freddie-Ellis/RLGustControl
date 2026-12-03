@@ -54,6 +54,8 @@ STAND_RETRIES: int = 2  # re-sends of an alpha the stand stopped short of
 PLOT_WINDOW_S: float = 30.0  # what the snapshot keeps for live plots
 N_SURFACES: int = CONFIG.rig.n_surfaces
 STREAMS: tuple[str, ...] = ("daq", "pcb", "stand", "tick")
+# The tap layout in use: the confirmed one the model is built to (src/ml/taps/confirmed_taps.py --adopt); tap_xx is
+# its tap of order xx. Its hash goes in each run's meta.json
 TAP_LAYOUT_FILE: Path = ROOT / "src" / "ml" / "taps" / "selections" / "taps.parquet"
 CONDITION_SCHEMA: dict[str, Any] = {"run": pl.String, "plan_id": pl.String, "segment": pl.Int32, "phase": pl.String,
                                     "steady": pl.Boolean}

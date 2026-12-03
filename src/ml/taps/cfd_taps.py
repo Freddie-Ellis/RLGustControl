@@ -26,7 +26,8 @@ cross-validation, and save it all in a new folder named after the targets:
     python -m src.ml.taps.cfd_taps --ignore-zones behind_splitters   lift a no-tap zone -> ..._no-behind_splitters/
 
 Each folder holds taps.parquet and taps.csv (the layout), summary.json (targets, group sizes and the cross-validated
-errors) and tap_selection.png. selections/taps.parquet is the layout in use and is never replaced by a run.
+errors) and tap_selection.png. selections/taps.parquet is the layout in use (the confirmed tunnel layout, from confirmed_taps --adopt) and is never
+replaced by a selection run.
 """
 
 import argparse
@@ -87,7 +88,8 @@ LEV_TAPS_M: tuple[tuple[float, float], ...] | None = None  # (x, y) of starboard
 GROUP_COLOURS: dict[str, str] = {"LEV": "orange", "greedy": "red", "actuator": "magenta", "uniform": "white"}
 
 # One folder per run of this script, named after its targets (see `selection_dir`). OUTPUT_DIR/taps.parquet is the
-# layout in use (the training scripts' default): a run never replaces it; copy a run's taps.parquet there to adopt it.
+# layout in use (the training scripts' default): a run never replaces it. It is the confirmed layout the tunnel model
+# is built to (confirmed_taps --adopt); copy a run's taps.parquet there to adopt another.
 OUTPUT_DIR: Path = Path(__file__).parent / "selections"
 
 

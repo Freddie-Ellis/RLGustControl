@@ -127,10 +127,24 @@ def find_rows(path: Path, sheet: str, column: str) -> dict[str, int]:
     return rows
 
 
-def write_cells(path: Path, sheet: str, cells: dict[str, str]) -> list[str]:
+def _add_row(xml: str, row: int) -> str:
+    """`xml` with an empty <row r="row"> in sheetData, in row order, and the sheet's dimension and autofilter grown to
+    cover it (the autofilter only if the row is directly below it, as appending to a list is)."""
+    later = next((m for m in re.finditer(r'<row r="(\d+)"', xml) if int(m.group(1)) > row), None)
+    at = later.start() if later is not None else xml.index("</sheetData>")
+    xml = xml[:at] + f'<row r="{row}"></row>' + xml[at:]
+    for tag in ("dimension", "autoFilter"):
+        found = re.search(rf'<{tag} ref="([A-Z]+\d+):([A-Z]+)(\d+)"', xml)
+        if found and (row > int(found.group(3)) if tag == "dimension" else row == int(found.group(3)) + 1):
+            xml = xml[:found.start()] + f'<{tag} ref="{found.group(1)}:{found.group(2)}{row}"' + xml[found.end():]
+    return xml
+
+
+def write_cells(path: Path, sheet: str, cells: dict[str, str], new_rows: bool = False) -> list[str]:
     """Set each cell ("H5" -> text) of `sheet`, keeping its style. Returns the refs skipped: formula cells (never
-    overwritten) and cells in rows that do not exist. Writes a temporary copy, then replaces the file: fails if the
-    workbook is open in Excel."""
+    overwritten) and cells in rows that do not exist. With `new_rows`, a missing row is added instead, and a cell that
+    did not exist takes the style of the cell above it (so a row appended to a list looks like the list). Writes a
+    temporary copy, then replaces the file: fails if the workbook is open in Excel."""
     with zipfile.ZipFile(path) as book:
         part = _sheet_part(book, sheet)
         xml = book.read(part).decode("utf-8")
@@ -154,9 +168,15 @@ def write_cells(path: Path, sheet: str, cells: dict[str, str]) -> list[str]:
             continue
         row_match = re.search(rf'<row r="{row}"[^>]*?(?:/>|>(?P<body>.*?)</row>)', xml, flags=re.S)
         if row_match is None:
-            skipped.append(ref)
-            continue
-        new = f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{value}</t></is></c>'
+            if not new_rows:
+                skipped.append(ref)
+                continue
+            xml = _add_row(xml, int(row))
+            row_match = re.search(rf'<row r="{row}"[^>]*?(?:/>|>(?P<body>.*?)</row>)', xml, flags=re.S)
+            assert row_match is not None, ref
+        above = re.search(rf'<c r="{letters.group(0)}{int(row) - 1}"[^>]*?\ss="(\d+)"', xml)
+        style = f' s="{above.group(1)}"' if new_rows and above else ""
+        new = f'<c r="{ref}"{style} t="inlineStr"><is><t xml:space="preserve">{value}</t></is></c>'
         if row_match.group("body") is None:  # an empty <row .../>
             opened = row_match.group(0)[:-2] + ">"
             xml = xml[:row_match.start()] + opened + new + "</row>" + xml[row_match.end():]

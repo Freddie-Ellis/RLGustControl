@@ -12,8 +12,8 @@ within MAX_INTERP_DISTANCE_M is not on the fixed wing (over a control surface or
 
 With every tap fixed, `select_taps` only scores the layout: the fraction of each load's variance left unexplained as
 the taps are added in the sheet's order, given the known deflections, on every run (training) and by k-fold
-cross-validation (each fold refits the estimator on the other runs; the taps stay put). LOADS are every force and
-moment coefficient. The layout the sheet started from (`--compare`, default ORIGINAL_LAYOUT) is scored the same way.
+cross-validation (each fold refits the estimator on the other runs; the taps stay put). LOADS are the selection's
+TARGETS: lift, roll and pitch (--loads for others). The layout the sheet started from (`--compare`, default ORIGINAL_LAYOUT) is scored the same way.
 
 Saved in selections/<YYYYmmdd-HHMMSS>_<loads>_confirmed/:
     taps.parquet, taps.csv     the confirmed layout in CFD axes, as a selection run saves it, plus x_cad_mm, y_mm,
@@ -26,9 +26,6 @@ Saved in selections/<YYYYmmdd-HHMMSS>_<loads>_confirmed/:
 
 import argparse
 import json
-import re
-import xml.etree.ElementTree as ElementTree
-import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -40,6 +37,7 @@ from torch import Tensor
 
 from src.config import CONFIG
 from src.data.cfd import CFD_DATA_DIR
+from src.data.xlsx import read_sheet
 from src.ml.atomic import atomic_write_text
 from src.ml.taps import actuator_observability
 from src.ml.taps.cfd_taps import (
@@ -47,6 +45,7 @@ from src.ml.taps.cfd_taps import (
     MAX_INTERP_DISTANCE_M,
     OUTPUT_DIR,
     TapLayout,
+    TARGETS,
     TapProblem,
     candidate_cp,
     cross_validated_curve,
@@ -63,54 +62,11 @@ CONFIRM_FILE: Path = OUTPUT_DIR / "Confirm Tap locations.xlsx"
 CONFIRM_SHEET: str = "Confirm Tap locations"
 # The selection run the confirm sheet was made from
 ORIGINAL_LAYOUT: Path = OUTPUT_DIR / "20261125-155004_C_L+C_m+C_l_actuators" / "taps.parquet"
-LOADS: tuple[str, ...] = ("C_L", "C_D", "C_Y", "C_l", "C_m", "C_n")  # forces, then roll, pitch and yaw moments
+LOADS: tuple[str, ...] = TARGETS  # lift, roll and pitch: what the layout was chosen for
 SKIN_COLUMNS: tuple[str, ...] = ("x", "y", "z", "nx", "ny", "nz", "surface")
-
-_XLSX = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
-         "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships"}
-_RELS = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
 
 
 # ---- The confirm sheet ----------------------------------------------------------------------------------------------
-
-def read_sheet(path: Path, sheet: str) -> tuple[list[str], list[list[str | None]]]:
-    """Headers (row 1, stripped) and the rows below them of one sheet of an .xlsx, as the values Excel last saved
-    (formulas as their results). Read with the standard library, so no Excel package is needed."""
-    with zipfile.ZipFile(path) as book:
-        names = book.namelist()
-        strings = [] if "xl/sharedStrings.xml" not in names else [
-            "".join(t.text or "" for t in item.iter(f"{{{_XLSX['m']}}}t"))
-            for item in ElementTree.fromstring(book.read("xl/sharedStrings.xml")).findall("m:si", _XLSX)
-        ]
-        workbook = ElementTree.fromstring(book.read("xl/workbook.xml"))
-        ids = {s.get("name"): s.get(f"{{{_XLSX['r']}}}id") for s in workbook.iter(f"{{{_XLSX['m']}}}sheet")}
-        if sheet not in ids:
-            raise ValueError(f"{path.name} has no sheet {sheet!r}; it has {list(ids)}")
-        rels = ElementTree.fromstring(book.read("xl/_rels/workbook.xml.rels"))
-        target = next(r.get("Target") for r in rels.iter(_RELS) if r.get("Id") == ids[sheet])
-        data = ElementTree.fromstring(book.read("xl/" + str(target).removeprefix("/xl/")))
-    rows: list[dict[int, str | None]] = []
-    for row in data.iter(f"{{{_XLSX['m']}}}row"):
-        cells: dict[int, str | None] = {}
-        for cell in row.findall("m:c", _XLSX):
-            value = cell.find("m:v", _XLSX)
-            text = None if value is None else value.text
-            if cell.get("t") == "s" and text is not None:
-                text = strings[int(text)]
-            cells[_column(str(cell.get("r")))] = text
-        rows.append(cells)
-    width = max((max(r, default=-1) for r in rows), default=-1) + 1
-    table = [[r.get(i) for i in range(width)] for r in rows]
-    return [(h or "").strip() for h in table[0]], table[1:]
-
-
-def _column(reference: str) -> int:
-    """'A1' -> 0, 'AB7' -> 27."""
-    index = 0
-    for letter in str(re.match(r"[A-Z]+", reference).group()):  # type: ignore[union-attr]
-        index = index * 26 + ord(letter) - ord("A") + 1
-    return index - 1
-
 
 def read_confirmed(path: Path = CONFIRM_FILE, sheet: str = CONFIRM_SHEET) -> pl.DataFrame:
     """The confirm sheet's taps in layout order: order, x_cad_mm, y_mm, surface, group, x_move, y_move, notes."""

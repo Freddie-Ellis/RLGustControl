@@ -2,16 +2,16 @@
 # Score the confirmed tap layout (src/ml/taps/confirmed_taps.py) on Iridis 6: extract the CFD runs, then run the
 # tap selection backwards on the confirm sheet and check how well the taps see each actuator.
 #
-# Submit from the repository root with your Python environment active (it needs torch, polars, pydantic, numpy and
-# matplotlib); sbatch passes the active environment on to the job:
-#     source <your venv>/bin/activate
+# Submit from the repository root. The job activates the Python environment itself: the repo's .venv, or VENV
+# (Python 3.14 with torch, polars, pydantic, numpy and matplotlib):
 #     sbatch hpc/confirmed_taps.slurm
+#     sbatch --export=ALL,VENV=/path/to/venv hpc/confirmed_taps.slurm
 #     sbatch hpc/confirmed_taps.slurm "src/ml/taps/selections/Confirm Tap locations.xlsx"   another confirm sheet
 # Settings, as environment variables (sbatch --export=ALL,NAME=value ...):
 #     BATCHES   glob of the batch folders in the runs dir to use (default batch3_*: the runs the selections used)
 #     DATA_DIR  where the extracted data goes (default on scratch, ~6 MB per run); runs already there are skipped
 #
-# Writes src/ml/taps/selections/<YYYYmmdd-HHMMSS>_C_L+C_D+C_Y+C_l+C_m+C_n_confirmed/ in the repo: download that.
+# Writes src/ml/taps/selections/<YYYYmmdd-HHMMSS>_C_L+C_m+C_l_confirmed/ in the repo: download that.
 
 #SBATCH --job-name=confirmed_taps
 #SBATCH --nodes=1
@@ -26,6 +26,17 @@ set -eo pipefail
 cd "${SLURM_SUBMIT_DIR}"
 repo_root="$(git rev-parse --show-toplevel)"
 cd "${repo_root}"
+
+venv="${VENV:-${repo_root}/.venv}"
+if [ ! -f "${venv}/bin/activate" ]; then
+    echo "No Python environment at ${venv}; pass one with sbatch --export=ALL,VENV=<path to venv>" >&2
+    exit 1
+fi
+source "${venv}/bin/activate"
+if ! python -c 'import sys; sys.exit(sys.version_info < (3, 14))'; then
+    echo "$(command -v python) is Python $(python --version 2>&1); the project needs 3.14" >&2
+    exit 1
+fi
 
 confirm_file="${1:-src/ml/taps/selections/Confirm Tap locations.xlsx}"
 batches="${BATCHES:-batch3_*}"

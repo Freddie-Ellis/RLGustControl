@@ -132,6 +132,9 @@ class SerialStand:
         self._running = True
         self._thread = threading.Thread(target=self._read, name="stand-serial", daemon=True)
         self._thread.start()
+        # Opening the port can leave a stray byte in the Uno's line buffer, which then spoils the first command
+        # ("Not understood"): end that line with a bare newline first.
+        self._send("")
         self._send(f"r {STAND_STATUS_MS}")
 
     def _send(self, text: str) -> None:
@@ -156,7 +159,9 @@ class SerialStand:
                     self._rows.append(row)
                 else:
                     self._log.append(f"{t:9.2f}  {line}")
-            if line.startswith("=== Linear actuator"):  # the board restarted: its status stream is off again
+            # The board restarted (its status stream is off again), or a command arrived garbled (perhaps the 'r'
+            # itself): ask for the stream again. Harmless if it is already on.
+            if line.startswith(("=== Linear actuator", "[CMD] Not understood")):
                 self._send(f"r {STAND_STATUS_MS}")
 
     def drain(self) -> pl.DataFrame | None:

@@ -59,9 +59,11 @@ STAND: dict[str, dict[str, str]] = {
         "sample rate": "20 (status line every 50 ms, firmware 'r 50')",
         "saved at": "every status line (stand/*.parquet); latest one per tick (tick.alpha)",
         "range": "-9.68 to 25 deg (linkage)",
-        "resolution": "1 encoder pulse = 0.078 mm of stroke (12.81 pulses/mm)",
-        "calibration": "12.81 pulses/mm, fitted 1 Dec 2026 to protractor readings at 25, 8 and 3 deg, all within "
-                       "0.1 deg",
+        "resolution": "1 encoder pulse = 0.254 mm of stroke (3.94 pulses/mm, Firgelli datasheet). TODO: measure",
+        "calibration": "TODO: recalibrate (h, j 100, measure the stroke). 3.94 pulses/mm from the Firgelli datasheet "
+                       "until then. The 1 Dec 2026 fit (12.81) counted motor noise spikes as pulses (about 3 per real "
+                       "pulse extending, fewer retracting: the zero drifted); since 4 Dec 2026 the firmware ignores "
+                       "spikes shorter than 20 us and pin 2 has an external 4.7k pull-up",
         "code": "src/hw/tunnel/devices.py SerialStand -> tick.alpha; the recorder waits for IDLE within 0.2 deg "
                 "before a hold",
     },

@@ -36,16 +36,21 @@
  *
  * Wiring (encoder). Check the colours against the Firgelli diagram:
  *   Blue  -> Arduino 5V      Yellow -> Arduino GND
- *   Green -> Arduino Pin 2   (open collector: INPUT_PULLUP is used)
+ *   Green -> Arduino Pin 2   (open collector: INPUT_PULLUP is used, plus an
+ *            external 4.7k pull-up to 5V since 4 Dec 2026)
  *   Do NOT put a 0.1uF capacitor on Pin 2 (1-4.7nF max if you need filtering).
+ *   The motor puts spikes a few us long on Pin 2. Each change on the pin is
+ *   read again PULSE_CONFIRM_US later and only counts if it held, so spikes
+ *   are ignored. 't' shows the raw edges next to the pulses actually counted.
  *
  * Relay 1 (pin 7) energised -> EXTEND  (stroke increases)
  * Relay 2 (pin 8) energised -> RETRACT (stroke decreases)
  * If it moves the wrong way, swap RELAY_EXT_PIN / RELAY_RET_PIN.
  *
  * CALIBRATE BEFORE CONNECTING THE WING:
- *   h, measure the length, j 1000, measure again.
- *   PULSES_PER_MM = 1000 / (change in length in mm). Currently 10.26.
+ *   h, measure the length, j 100, measure again.
+ *   PULSES_PER_MM = 100 / (change in length in mm). Then j -100 and check it
+ *   comes back the same amount.
  */
 
 #include <stdlib.h>
@@ -84,12 +89,14 @@ const float AOA_OFFSET_DEG = 0.0f;   // protractor reads 25 deg at home = model 
 const float ANGLE_MAX_DEG = MODEL_MAX_DEG + AOA_OFFSET_DEG;
 const float ANGLE_MIN_DEG = MODEL_MIN_DEG + AOA_OFFSET_DEG;
 
-// Pulse scale fitted on the rig (1 Dec 2026) to three protractor readings:
-// 25 deg at home, 8 deg at 1000 pulses, 3 deg at 1251 pulses. Best fit through
-// the linkage model, no offset: 12.81 pulses/mm, all three within 0.1 deg.
-// (Previously tried: 3.94 from the Firgelli datasheet, too short; 20.55 from
-// the original code, too far.)
-const float PULSES_PER_MM   = 12.81f;
+// TODO: recalibrate on the rig (h, j 100, measure). 3.94 is the Firgelli
+// datasheet value. The old fit, 12.81 (1 Dec 2026, protractor at 25, 8 and
+// 3 deg), counted motor noise spikes as pulses: about 3 per real pulse when
+// extending and fewer when retracting, so the zero drifted. With the spike
+// filter only real pulses count. Kept at the datasheet value until measured:
+// if any noise still gets counted, every move stops short of its target
+// (towards home) rather than overshooting.
+const float PULSES_PER_MM   = 3.94f;
 const int32_t MAX_PULSES    = (int32_t)(STROKE_MAX_MM * PULSES_PER_MM + 0.5f);
 
 // ------------------------------------------------------------------
@@ -110,6 +117,7 @@ const uint16_t HOME_CHECK_MS      = 2000;   // extend time to prove the encoder 
 const uint32_t HOME_TIMEOUT_MS    = 180000UL;
 const uint32_t MOVE_TIMEOUT_MS    = 180000UL;
 const uint32_t PULSE_DEBOUNCE_US  = 400;    // ignore edges closer than this
+const uint8_t  PULSE_CONFIRM_US   = 20;     // a pin 2 change counts only if it holds this long
 const int32_t  OVERTRAVEL_PULSES  = 30;     // software limit margin, ~3 mm
 const int32_t  JOG_MAX_PULSES     = 3000;
 const uint32_t MIN_REAL_PULSES    = 10;     // fewer while homing = not moving
@@ -126,7 +134,9 @@ volatile int32_t  pulseCount  = 0;   // position in pulses (0 = home)
 volatile uint32_t pulseTotal  = 0;   // all accepted pulses
 volatile uint32_t lastPulseUs = 0;   // time of last accepted pulse
 volatile int8_t   countDir    = 0;   // +1 extend, -1 retract, 0 = ignore
-volatile uint32_t rawEdges    = 0;   // every rising edge, no debounce (for 't')
+volatile uint32_t rawEdges    = 0;   // every change on pin 2, spikes included (for 't')
+volatile uint32_t goodPulses  = 0;   // pulses that passed the filters, any direction (for 't')
+volatile bool     encHigh     = true;  // pin 2 level, as last confirmed
 
 uint32_t stallRefUs = 0;             // stall timer start, separate from debounce
 bool     homed      = false;
@@ -229,11 +239,21 @@ uint32_t lastCharMs = 0;
 // ==================================================================
 // ISR
 // ==================================================================
+// Runs on every change of pin 2. The pin is read again PULSE_CONFIRM_US later:
+// a motor noise spike has gone by then and leaves the pin at its confirmed
+// level, so it is ignored. A real pulse lasts milliseconds. One pulse is
+// counted per confirmed low-to-high change.
 void onPulse() {
   rawEdges++;
+  delayMicroseconds(PULSE_CONFIRM_US);
+  bool high = PIND & _BV(PD2);   // pin 2 (ENC_PIN) on the Uno, read straight from the port
+  if (high == encHigh) return;
+  encHigh = high;
+  if (!high) return;
   uint32_t now = micros();
   if ((uint32_t)(now - lastPulseUs) < PULSE_DEBOUNCE_US) return;
   lastPulseUs = now;
+  goodPulses++;
   if (countDir > 0)      { pulseCount++; pulseTotal++; }
   else if (countDir < 0) { pulseCount--; pulseTotal++; }
 }
@@ -632,9 +652,9 @@ void jog(int32_t n) {
 void testRun(int8_t dir) {
   Serial.println(dir > 0 ? F("[TEST] Relay pin 7 ON for 2 s. Watch the rod.")
                          : F("[TEST] Relay pin 8 ON for 2 s. Watch the rod."));
-  noInterrupts(); uint32_t e0 = rawEdges; interrupts();
+  noInterrupts(); uint32_t e0 = rawEdges; uint32_t g0 = goodPulses; interrupts();
   uint32_t t0 = millis();
-  uint16_t changes = 0, highs = 0, samples = 0;
+  uint32_t changes = 0, highs = 0, samples = 0;
   int last = digitalRead(ENC_PIN);
 
   digitalWrite(dir > 0 ? RELAY_EXT_PIN : RELAY_RET_PIN, RELAY_ON);
@@ -647,11 +667,13 @@ void testRun(int8_t dir) {
   motorStop();
   delay(300);
 
-  noInterrupts(); uint32_t e1 = rawEdges; interrupts();
-  Serial.print(F("       interrupt edges="));
+  noInterrupts(); uint32_t e1 = rawEdges; uint32_t g1 = goodPulses; interrupts();
+  Serial.print(F("       counted pulses="));
+  Serial.print(g1 - g0);
+  Serial.print(F("  (polled changes/2="));
+  Serial.print(changes / 2);
+  Serial.print(F(", should match)  raw edges="));
   Serial.print(e1 - e0);
-  Serial.print(F("  polled changes="));
-  Serial.print(changes);
   Serial.print(F("  pin2 HIGH "));
   Serial.print(samples ? (100UL * highs / samples) : 0);
   Serial.println(F("% of the time"));
@@ -961,7 +983,8 @@ void setup() {
   Serial.begin(115200);
 
   pinMode(ENC_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(ENC_PIN), onPulse, RISING);
+  encHigh = digitalRead(ENC_PIN);
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN), onPulse, CHANGE);
 
   Serial.println(F("=== Linear actuator angle controller (serial) ==="));
   Serial.print(F("Allowed angle: "));

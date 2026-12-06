@@ -1,0 +1,142 @@
+"""The Wind Tunnel tab's live pressures: a contour of each skin on the real planform.
+
+The upper and lower skins seen from above (nose up, right wing on the right), over the wing's outline with its
+control surfaces drawn in. Each tap is a dot coloured by its pressure; hover one for its number, where it is read
+(board, ADC, channel) and its value, which is also how the tap -> channel table is checked (press a tap, see which
+dot moves). A tap whose sensor reads off-scale is left out of the fill and drawn as a hollow grey ring. The colour
+scale is symmetric about zero and follows the working taps.
+
+Display only: the recorder's snapshot gives the numbers, tap_field the geometry and the fill.
+"""
+
+from collections.abc import Callable
+
+import numpy as np
+import pyqtgraph as pg
+from qtpy.QtCore import QRectF, Qt
+from qtpy.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from src.hw.tunnel import tap_field
+from src.hw.tunnel.recorder import Snapshot
+from src.hw.tunnel.taps import TapCalibration
+
+COLORMAP = pg.colormap.get("CET-D1")  # diverging: suction blue, pressure red
+LOOKUP = COLORMAP.getLookupTable(nPts=256)
+MIN_LEVEL_PA = 20.0  # the colour scale never zooms in further than +-this
+LEVEL_DECAY = 0.97  # the scale shrinks at most this much per poll, so it does not flicker
+WING = (55, 55, 60)  # the planform where nothing is filled (fuselage, out of the taps' reach)
+OUTLINE = pg.mkPen((200, 200, 200), width=1.5)
+SURFACE_OUTLINE = pg.mkPen((150, 150, 150), width=1, style=Qt.PenStyle.DashLine)
+NO_DATA = (90, 90, 90)
+DOT_SIZE = 10
+
+
+def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) -> pg.ImageItem:
+    """A boolean mask as a flat-coloured image (transparent where False), placed on `rect`."""
+    rgba = np.zeros((*mask.shape, 4), dtype=np.uint8)
+    rgba[mask] = (*colour, 255)
+    image = pg.ImageItem()
+    image.setImage(rgba, rect=rect)
+    return image
+
+
+class TapView(QWidget):
+    def __init__(self, zero_taps: Callable[[], None]) -> None:
+        super().__init__()
+        self.field = tap_field.build()
+        channels = TapCalibration(None)  # only for where each tap is read
+        self.tap_names = {i: f"tap_{i:02d}  {channels.channel_name(i)}  {'right' if y > 0 else 'left'}"
+                          for skin in self.field.skins for i, y in zip(skin.taps.tolist(), skin.y.tolist(), strict=True)}
+        # the planform in metres, y across and x aft. Given with every setImage: a rect set before the first image
+        # has nothing to scale and leaves the item's transform broken
+        self.rect = QRectF(self.field.y0, self.field.x0, self.field.width, self.field.height)
+        self.level_pa = MIN_LEVEL_PA
+
+        self.status = QLabel("not recording")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.RichText)
+        zero = QPushButton("Zero taps (wind off)")
+        zero.setToolTip("Average every channel for 2 s with the tunnel OFF and use it as the zero from now on "
+                        "(saved with the day)")
+        zero.clicked.connect(zero_taps)
+        header = QHBoxLayout()
+        header.addWidget(self.status, stretch=1)
+        header.addWidget(zero, alignment=Qt.AlignmentFlag.AlignTop)
+
+        self.graphics = pg.GraphicsLayoutWidget()
+        self.images: list[pg.ImageItem] = []
+        self.dots: list[pg.ScatterPlotItem] = []
+        for row, skin in enumerate(self.field.skins):
+            plot = self.graphics.addPlot(row=row, col=0, title=f"{skin.name} skin" +
+                                         (", seen from above" if skin.name == "lower" else ""))
+            plot.setAspectLocked(True)
+            plot.invertY(True)  # nose up: x runs aft, down the screen
+            plot.hideAxis("left")
+            plot.hideAxis("bottom")
+            plot.setMouseEnabled(False, False)
+            plot.hideButtons()
+            plot.addItem(_mask_image(self.field.planform, WING, self.rect))
+            image = pg.ImageItem()
+            image.setColorMap(COLORMAP)
+            plot.addItem(image)
+            for mask, pen in ((self.field.surfaces, SURFACE_OUTLINE), (self.field.planform, OUTLINE)):
+                holder = _mask_image(mask, (0, 0, 0), self.rect)  # gives the outline the image's transform
+                holder.setOpacity(0.0)
+                plot.addItem(holder)
+                outline = pg.IsocurveItem(data=mask.astype(np.float64), level=0.5, pen=pen)
+                outline.setParentItem(holder)
+                outline.setOpacity(1.0)
+                outline.setFlag(outline.GraphicsItemFlag.ItemIgnoresParentOpacity, True)
+            dots = pg.ScatterPlotItem(x=skin.y, y=skin.x, size=DOT_SIZE, pen=pg.mkPen("k"), hoverable=True,
+                                      hoverPen=pg.mkPen("w", width=2), data=self._labels(skin.taps, None, None),
+                                      tip=lambda x, y, data: str(data))
+            dots.setZValue(10)
+            plot.addItem(dots)
+            plot.setRange(xRange=(self.field.y0, self.field.y0 + self.field.width),
+                          yRange=(self.field.x0, self.field.x0 + self.field.height), padding=0.01)
+            self.images.append(image)
+            self.dots.append(dots)
+        self.bar = pg.ColorBarItem(values=(-MIN_LEVEL_PA, MIN_LEVEL_PA), colorMap=COLORMAP, interactive=False,
+                                   label="pressure [Pa]")
+        self.bar.setImageItem(self.images)
+        self.graphics.addItem(self.bar, row=0, col=1, rowspan=2)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(header)
+        layout.addWidget(self.graphics, stretch=1)
+
+    def _labels(self, taps: np.ndarray, pa: np.ndarray | None, working: np.ndarray | None) -> list[str]:
+        """Each tap's hover text: which tap, where it is read, which side, its value now."""
+        out = []
+        for i in taps.tolist():
+            value = ("no data" if pa is None or working is None else f"{pa[i]:+.1f} Pa" if working[i]
+                     else "OFF-SCALE: sensor broken or unplugged")
+            out.append(f"{self.tap_names[i]}\n{value}")
+        return out
+
+    def show_snapshot(self, snap: Snapshot) -> None:
+        zero = f"zeroed {snap.tap_zero.replace('T', ' ')}" if snap.tap_zero else \
+            "<b style='color:#e57373'>NOT ZEROED</b>: the sensor offsets (kPa) swamp the reading"
+        if snap.tap_zeroing:
+            zero = "<b>zeroing ... (wind must be off)</b>"
+        self.status.setText(f"{zero}<br>{snap.tap_status}")
+        pa, working = snap.taps_pa, snap.taps_working
+        if pa is None or working is None:  # no frames lately: show the bare wing, not an old frame
+            for image, dots, skin in zip(self.images, self.dots, self.field.skins, strict=True):
+                image.clear()
+                dots.setBrush(pg.mkBrush(NO_DATA))
+                dots.data["data"] = self._labels(skin.taps, None, None)
+            return
+        live = np.abs(pa[working]) if working.any() else np.zeros(1)
+        self.level_pa = max(MIN_LEVEL_PA, float(live.max()), self.level_pa * LEVEL_DECAY)
+        levels = (-self.level_pa, self.level_pa)
+        self.bar.setLevels(levels)
+        for image, dots, skin, values in zip(self.images, self.dots, self.field.skins,
+                                             self.field.images(pa, working), strict=True):
+            image.setImage(values, levels=levels, autoLevels=False, rect=self.rect)
+            shade = np.clip((pa[skin.taps] - levels[0]) / (levels[1] - levels[0]) * 255, 0, 255).astype(int)
+            ok = working[skin.taps]
+            dots.setBrush([pg.mkBrush(*LOOKUP[s]) if w else pg.mkBrush(None) for s, w in zip(shade, ok, strict=True)])
+            dots.setPen([pg.mkPen("k") if w else pg.mkPen(NO_DATA, width=2) for w in ok])
+            dots.data["data"] = self._labels(skin.taps, pa, working)

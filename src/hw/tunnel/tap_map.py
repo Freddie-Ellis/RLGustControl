@@ -16,7 +16,7 @@ import polars as pl
 
 from src.config import CONFIG
 from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.recorder import TAP_LAYOUT_FILE
+from src.hw.tunnel.taps import TAP_LAYOUT_FILE
 
 FILE_NAME: str = "Tap map.tsv"
 FIRST_K: int = 10  # "In first 10": the taps a 10-tap deployment would keep (the first in layout order)

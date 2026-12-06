@@ -2,12 +2,15 @@
 
     08-12-2026.xlsx                 the day plan (Run matrix tab), a copy of the Teams master
     actuators/<run>.csv             the actuator schedule of each run (src/hw/tunnel/schedule.py)
+    tap_zero.json                   the latest wind-off zero of every pressure channel (src/hw/tunnel/taps.py)
     data/continuous/<session>/      everything every device sent, all day, in chunks (src/hw/tunnel/recorder.py)
         session.json                when the session started, its devices and settings
         daq/part-00000.parquet      load cell (and q, temperature when plugged in), at the DAQ rate
-        pcb/part-00000.parquet      the 48 tap pressures, at the PCB rate
+        pcb/part-00000.parquet      the PCB's status lines: the servo pulses it output, watchdog, every 20 ms
+        taps/part-00000.parquet     the PCB's pressure frames, 500 Hz: raw codes of all 64 ADC channels (taps.py
+                                    calibrates them; CONFIG.rig.tap_channels picks the 48 taps)
         stand/part-00000.parquet    the alpha stand's status lines
-        tick/part-00000.parquet     100 Hz: commands, run state and per-tick averages of everything
+        tick/part-00000.parquet     100 Hz: commands, run state and per-tick averages of everything (taps in Pa)
     data/<run>/                     one folder per recorded run (A1, B13, B13_r2 for a retake)
         meta.json                   what was run, when (session clock), conditions, status
         actuators.csv               the schedule as played
@@ -38,6 +41,10 @@ class DayPaths:
     @property
     def actuators_dir(self) -> Path:
         return self.root / "actuators"
+
+    @property
+    def tap_zero_file(self) -> Path:
+        return self.root / "tap_zero.json"
 
     @property
     def data_dir(self) -> Path:

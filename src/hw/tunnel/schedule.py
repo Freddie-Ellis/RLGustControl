@@ -33,7 +33,7 @@ import torch
 from src.config import CONFIG
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.plan import load_run_matrix
-from src.ml.taps.latin_hyper import ANGLE_RESOLUTION_DEG, LEADING_EDGE_MAX_ABS_DEG, SPLITTER_MIN_OPEN_DEG
+from src.ml.taps.latin_hyper import ANGLE_RESOLUTION_DEG, SPLITTER_MIN_OPEN_DEG, actuator_input
 
 N_SURFACES: int = CONFIG.rig.n_surfaces
 SURFACE_COLUMNS: list[str] = [f"deg_{k:02d}" for k in range(N_SURFACES)]
@@ -74,11 +74,10 @@ def travel() -> tuple[list[float], list[float]]:
 
 
 def cfd_limits() -> tuple[list[float], list[float]]:
-    """Each surface's range in the CFD design: the rig travel with the leading-edge flaps cut to +-30 deg."""
-    lower, upper = travel()
-    for k in CONFIG.rig.leading_edge_surfaces:
-        lower[k], upper[k] = -LEADING_EDGE_MAX_ABS_DEG, LEADING_EDGE_MAX_ABS_DEG
-    return lower, upper
+    """Each surface's range in the CFD design (src/ml/taps/latin_hyper.py), inside the rig travel: random and LHS
+    points stay where the CFD has data."""
+    inputs = [actuator_input(k) for k in range(N_SURFACES)]
+    return [i.lower for i in inputs], [i.upper for i in inputs]
 
 
 def clamp(deg: list[float]) -> tuple[float, ...]:

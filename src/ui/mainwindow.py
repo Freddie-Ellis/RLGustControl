@@ -31,7 +31,6 @@ class MainWindow(QMainWindow):
         self.cfd = CfdTab()
         self.tunnel = TunnelTab()
         self.run_check = RunCheckTab()
-        self.run_check = RunCheckTab()
         self.profiler: cProfile.Profile | None = None  # a profile of the UI being taken now, if any
 
         self.profile_shortcut = QShortcut("Ctrl+Shift+P", self)
@@ -45,7 +44,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.compare, "Compare")
         self.tabs.addTab(self.cfd, "CFD")
         self.tabs.addTab(self.tunnel, "Wind Tunnel Test")
-        self.tabs.addTab(self.run_check, "Run Check")
         self.tabs.addTab(self.run_check, "Run Check")
         self.tabs.currentChanged.connect(lambda _: self.tabs.currentWidget() is self.run_check and self.run_check.refresh())
         self.setCentralWidget(self.tabs)

@@ -2,10 +2,12 @@
 
 Top: the devices (mock, or a serial port) and Start / Stop recording. Recording runs all day; runs are played on top.
 Left: the day's Run matrix with what has been recorded, the run's on-the-day inputs, the run controls (Start run,
-Pause, Resume, Next, Abort, NEUTRAL, which Esc also triggers) and the stand's manual controls; then the state of the
+Pause, Resume, Next, Abort, NEUTRAL, which Esc also triggers, HOME) and the stand's manual controls; then the state of the
 run and of every device.
 Right: the last 30 s live: alpha (measured, target, and the steady windows shaded), the surface commands, two loads,
-and the mean tap pressure with q. Bottom: the recorder's messages and the stand's own output.
+and the mean tap pressure (with its rolling mean) and q, against session time; beside them the live pressures
+(tap_view.py: a contour of each skin on the planform, and Zero taps). Bottom: the recorder's messages and the stand's
+own output.
 
 Only display and launching here: the recorder holds the logic.
 """
@@ -46,8 +48,9 @@ from src.hw.tunnel import schedule
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.devices import MOCK, OFF, serial_ports
 from src.hw.tunnel.plan import load_run_matrix
-from src.hw.tunnel.recorder import Recorder, RunInputs, Snapshot
+from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
 from src.ui.plotting import series_pen
+from src.ui.tabs.tap_view import TapView
 
 POLL_MS = 100
 GOOD, BAD, WARN, IDLE = "#4caf50", "#e57373", "#ffb74d", "#9e9e9e"
@@ -125,17 +128,22 @@ class TunnelTab(QWidget):
         self.abort_btn = QPushButton("Abort run")
         self.neutral_btn = QPushButton("NEUTRAL (Esc)")
         self.neutral_btn.setStyleSheet("background:#b71c1c; color:white; font-weight:bold")
+        self.home_btn = QPushButton("HOME")
+        self.home_btn.setToolTip("Surfaces to their power-up positions (splitters part open, clear of the stops) and "
+                                 "pause any run. Stop recording also leaves them here.")
         self.start_btn.clicked.connect(self._start_run)
         self.pause_btn.clicked.connect(lambda: self._call(lambda r: r.pause()))
         self.resume_btn.clicked.connect(lambda: self._call(lambda r: r.resume()))
         self.next_btn.clicked.connect(lambda: self._call(lambda r: r.next_segment()))
         self.abort_btn.clicked.connect(self._abort)
         self.neutral_btn.clicked.connect(lambda: self._call(lambda r: r.neutral()))
+        self.home_btn.clicked.connect(lambda: self._call(lambda r: r.home_surfaces()))
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=lambda: self._call(lambda r: r.neutral()))
         controls = QGridLayout()
         for i, b in enumerate((self.start_btn, self.pause_btn, self.resume_btn, self.next_btn, self.abort_btn)):
             controls.addWidget(b, 0, i)
-        controls.addWidget(self.neutral_btn, 1, 0, 1, 5)
+        controls.addWidget(self.neutral_btn, 1, 0, 1, 4)
+        controls.addWidget(self.home_btn, 1, 4)
 
         self.stand_angle = QDoubleSpinBox(minimum=-10, maximum=25, decimals=2, singleStep=0.5, suffix=" °")
         stand_go = QPushButton("Stand to")
@@ -185,8 +193,10 @@ class TunnelTab(QWidget):
         self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k]) for k in range(CONFIG.rig.n_surfaces)]
         self.fz_curve = self.p_load.plot(pen=series_pen(1, 2), name="Fz [N]")
         self.my_curve = self.p_load.plot(pen=series_pen(3, 2), name="My [N m]")
-        self.taps_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap")
+        self.taps_curve = self.p_taps.plot(pen=pg.mkPen((120, 170, 230, 90)), name="mean tap")
+        self.taps_rolling_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap, 0.5 s rolling")
         self.q_curve = self.p_taps.plot(pen=series_pen(7, 2), name="q")
+        self.p_taps.setLabel("bottom", "session time [s]")
 
         # --- bottom: messages ---
         self.messages = QPlainTextEdit(readOnly=True)
@@ -197,8 +207,14 @@ class TunnelTab(QWidget):
         logs.addTab(self.stand_log, "Stand")
         logs.addTab(self.pcb_log, "PCB")
 
+        self.tap_view = TapView(zero_taps=lambda: self._call(lambda r: r.zero_taps()))
+        live = QSplitter(Qt.Orientation.Horizontal)
+        live.addWidget(self.plots)
+        live.addWidget(self.tap_view)
+        live.setSizes([450, 700])
+
         right = QSplitter(Qt.Orientation.Vertical)
-        right.addWidget(self.plots)
+        right.addWidget(live)
         right.addWidget(logs)
         right.setSizes([600, 200])
         body = QSplitter(Qt.Orientation.Horizontal)
@@ -206,8 +222,8 @@ class TunnelTab(QWidget):
         body.addWidget(right)
         left.setMinimumWidth(420)
         body.setStretchFactor(0, 2)
-        body.setStretchFactor(1, 3)
-        body.setSizes([560, 840])
+        body.setStretchFactor(1, 5)
+        body.setSizes([480, 1100])
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -222,7 +238,9 @@ class TunnelTab(QWidget):
     def _plot(self, row: int, label: str) -> pg.PlotItem:
         plot = self.plots.addPlot(row=row, col=0)
         plot.setLabel("left", label)
+        plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" rescaling of a flat trace
         plot.showGrid(x=True, y=True, alpha=0.3)
+        plot.setMouseEnabled(x=False, y=True)  # time always follows the last PLOT_WINDOW_S
         plot.addLegend(offset=(5, 5), labelTextSize="7pt")
         if row:
             plot.setXLink(self.p_alpha)
@@ -355,6 +373,7 @@ class TunnelTab(QWidget):
         self.next_btn.setEnabled(in_run)
         self.abort_btn.setEnabled(in_run)
         self.neutral_btn.setEnabled(recording)
+        self.home_btn.setEnabled(recording)
         for box in (self.stand_port, self.pcb_port, self.daq_port):
             box.setEnabled(not recording)
         self.day.setEnabled(not recording)
@@ -374,6 +393,7 @@ class TunnelTab(QWidget):
         self._show_state(snap)
         self._show_devices(snap)
         self._show_plots(snap)
+        self.tap_view.show_snapshot(snap)
         if snap.messages != self._shown_messages:
             new = snap.messages[len(self._shown_messages):] if snap.messages[:len(self._shown_messages)] == \
                 self._shown_messages else snap.messages
@@ -415,7 +435,8 @@ class TunnelTab(QWidget):
         p = snap.plot
         if len(p["t"]) < 2:
             return
-        t = p["t"] - p["t"][-1]  # seconds before now
+        t = p["t"]  # session time: the axis scrolls with it
+        self.p_alpha.setXRange(t[-1] - PLOT_WINDOW_S, t[-1], padding=0)  # every plot is x-linked to this one
         self.alpha_curve.setData(t, p["alpha"], connect="finite")
         self.alpha_target_curve.setData(t, p["alpha_target"], connect="finite")
         finite = p["alpha"][np.isfinite(p["alpha"])]
@@ -426,4 +447,5 @@ class TunnelTab(QWidget):
         self.fz_curve.setData(t, p["fz"], connect="finite")
         self.my_curve.setData(t, p["my"], connect="finite")
         self.taps_curve.setData(t, p["taps_mean"], connect="finite")
+        self.taps_rolling_curve.setData(t, p["taps_rolling"], connect="finite")
         self.q_curve.setData(t, p["q"], connect="finite")

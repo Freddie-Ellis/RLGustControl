@@ -16,7 +16,12 @@ Settled means: the stand reports IDLE at the segment's alpha (within ALPHA_TOL_D
 targets and settle_s has passed, and every device is sending. Anything else during settle or hold restarts the settle
 (counted in the segment's `resettles`), so a hold window is only ever recorded still.
 
-Controls (thread-safe, from the UI): start_run, pause, resume, next_segment, abort, neutral, home_stand, stand_to.
+Controls (thread-safe, from the UI): start_run, pause, resume, next_segment, abort, neutral, home_surfaces,
+home_stand, stand_to, zero_taps.
+
+The taps stream holds the PCB's raw pressure frames (all 64 ADC channels, 500 Hz; taps.py). The tick rows carry the
+48 tap pressures in Pa, through the day's wind-off zero (Zero taps; <day>/tap_zero.json) and the nominal sensor
+sensitivity: empty until a zero has been taken. Recalibrate from the raw frames in post-processing.
 A run's folder (<day>/data/<run>/) gets meta.json at the start (status "running") and again at the end, with the
 played schedule and segments.parquet: each segment's times on the session clock, its hold window among them.
 """
@@ -43,26 +48,28 @@ from src.hw.clock import FixedRateClock
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.devices import LOAD_COLUMNS, TAP_COLUMNS, Devices, StandStatus, open_devices
 from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, to_frame
+from src.hw.tunnel.taps import RAW_COLUMNS, TAP_LAYOUT_FILE, ZERO_S, TapCalibration, TapZero, raw_means
 from src.ml.atomic import atomic_write_text, replace, tmp_path
 
 TICK_DT_S: float = 0.01
 FLUSH_S: float = 5.0  # chunk length of the continuous files
-STALL_S: dict[str, float] = {"pcb": 0.5, "daq": 0.5, "stand": 1.0}  # silence that counts as a device dropping out
+# silence that counts as a device dropping out. The taps only count once they have been seen: a PCB without its
+# sensor boards still drives the servos.
+STALL_S: dict[str, float] = {"pcb": 0.5, "taps": 0.5, "daq": 0.5, "stand": 1.0}
+TAP_VIEW_TICKS: int = 20  # the live tap contour averages this many ticks (0.2 s)
+TAP_ROLLING_TICKS: int = 50  # the live mean-tap plot's rolling mean (0.5 s)
 ALPHA_TOL_DEG: float = 0.2  # TODO: the stand locks to ~0.2 mm; confirm on the rig. Reached alpha within this
 ALPHA_TIMEOUT_S: float = 180.0  # a stand move this long pauses the run
 STAND_RETRIES: int = 2  # re-sends of an alpha the stand stopped short of
 PLOT_WINDOW_S: float = 30.0  # what the snapshot keeps for live plots
 N_SURFACES: int = CONFIG.rig.n_surfaces
-STREAMS: tuple[str, ...] = ("daq", "pcb", "stand", "tick")
-# The tap layout in use: the confirmed one the model is built to (src/ml/taps/confirmed_taps.py --adopt); tap_xx is
-# its tap of order xx. Its hash goes in each run's meta.json
-TAP_LAYOUT_FILE: Path = ROOT / "src" / "ml" / "taps" / "selections" / "taps.parquet"
+STREAMS: tuple[str, ...] = ("daq", "pcb", "taps", "stand", "tick")
 CONDITION_SCHEMA: dict[str, Any] = {"run": pl.String, "plan_id": pl.String, "segment": pl.Int32, "phase": pl.String,
                                     "steady": pl.Boolean}
 TICK_SCHEMA: dict[str, Any] = {
     "tick": pl.Int64, "t": pl.Float64, "late_ms": pl.Float32, **CONDITION_SCHEMA, "label": pl.String,
     "alpha_target": pl.Float32, "alpha": pl.Float32, "stand_state": pl.String, "stand_homed": pl.Boolean,
-    "pcb_samples": pl.UInt16, "daq_samples": pl.UInt16,
+    "pcb_samples": pl.UInt16, "tap_samples": pl.UInt16, "daq_samples": pl.UInt16,
     **{f"cmd_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
     **{f"target_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
     "q": pl.Float32, "temp_c": pl.Float32, **dict.fromkeys(LOAD_COLUMNS, pl.Float32),
@@ -211,7 +218,12 @@ class Snapshot:
     q: float
     late_ticks: int
     messages: list[str]
-    plot: dict[str, np.ndarray]  # t, alpha, alpha_target, steady, cmd (T, 12), fz, my, q, taps_mean
+    plot: dict[str, np.ndarray]  # t, alpha, alpha_target, steady, cmd (T, 12), fz, my, q, taps_mean, taps_rolling
+    taps_pa: np.ndarray | None  # the 48 taps over the last TAP_VIEW_TICKS [Pa], layout order; None without frames
+    taps_working: np.ndarray | None  # (48,) bool: False for a tap whose channel is off-scale (sensor broken)
+    tap_zero: str  # when the zero in use was taken ("" if none: taps_pa is then swamped by the sensor offsets)
+    tap_zeroing: bool  # a zero is being taken
+    tap_status: str  # the PCB's ADC health: which answer, CRC errors, missed and dropped frames
 
 
 # ---- Recorder -------------------------------------------------------------------------------------------------------
@@ -241,7 +253,12 @@ class Recorder:
         self.alpha_target = math.nan
         self.stand: StandStatus | None = None
         self.last_seen: dict[str, float] = {}
-        self.arrivals: dict[str, deque[tuple[float, int]]] = {s: deque() for s in ("pcb", "daq", "stand")}
+        self.arrivals: dict[str, deque[tuple[float, int]]] = {s: deque() for s in ("pcb", "taps", "daq", "stand")}
+        self.taps = TapCalibration(TapZero.load(paths.tap_zero_file))
+        self.zeroing: tuple[float, list[np.ndarray]] | None = None  # (end time, raw frames so far) while zeroing
+        self.tap_view: deque[np.ndarray] = deque(maxlen=TAP_VIEW_TICKS)  # per-tick raw means
+        self.taps_working = np.ones(CONFIG.rig.n_taps, dtype=bool)  # off-scale taps (broken sensors) are False
+        self.tap_status = "no pressure frames yet"
         self.q = math.nan
         self.tick = 0
         self.clock = FixedRateClock(TICK_DT_S)
@@ -272,14 +289,13 @@ class Recorder:
         self._say(f"session {self.session} started, recording to {self.folder}")
 
     def stop(self) -> None:
-        """Abort any run, surfaces to neutral, stop recording and close the devices."""
+        """Abort any run, surfaces home (parked, watchdog off: nothing moves after), stop recording, close the devices."""
         if self._thread is not None:
             self._commands.put(("shutdown", ()))
             self._thread.join(timeout=5.0)
         self._running.clear()
         if self.devices is not None:
-            self.devices.pcb.neutral()
-            self.devices.close()
+            self.devices.close()  # the PCB's close sends it home
         if self.writer is not None:
             self.writer.close()
 
@@ -304,6 +320,11 @@ class Recorder:
         """Surfaces to neutral at once (no ramp) and pause any run."""
         self._commands.put(("neutral", ()))
 
+    def home_surfaces(self) -> None:
+        """Surfaces to their power-up (home) positions at once (CONFIG.rig.power_up_us: the splitters part open) and
+        pause any run. Resume ramps back to the run's targets from there."""
+        self._commands.put(("home_surfaces", ()))
+
     def reset_pcb(self) -> None:
         """Reset the PCB board (servos to neutral) and reconnect; pauses any run."""
         self._commands.put(("reset_pcb", ()))
@@ -314,6 +335,11 @@ class Recorder:
     def stand_to(self, deg: float) -> None:
         """Move the stand by hand, between runs only."""
         self._commands.put(("stand_to", (deg,)))
+
+    def zero_taps(self) -> None:
+        """Take a wind-off zero of every pressure channel over the next ZERO_S (the tunnel must be off), save it with
+        the day and use it from then on."""
+        self._commands.put(("zero_taps", ()))
 
     def snapshot(self) -> Snapshot | None:
         with self._lock:
@@ -384,14 +410,19 @@ class Recorder:
         assert self.devices is not None and self.writer is not None
         conditions = self._conditions()
         frames: dict[str, pl.DataFrame] = {}
-        for name, device in (("pcb", self.devices.pcb), ("daq", self.devices.daq), ("stand", self.devices.stand)):
-            frame = device.drain()
+        pcb, daq, stand = self.devices.pcb, self.devices.daq, self.devices.stand
+        for name, drain in (("pcb", pcb.drain), ("taps", pcb.drain_taps), ("daq", daq.drain), ("stand", stand.drain)):
+            frame = drain()
             if frame is None or frame.is_empty():
                 continue
             frames[name] = frame
             self.last_seen[name] = t
             self.arrivals[name].append((t, frame.height))
             self.writer.add(name, frame, conditions)
+        if "taps" in frames:
+            self._take_taps(frames["taps"])
+        if self.zeroing is not None and t >= self.zeroing[0]:
+            self._finish_zero()
         if "stand" in frames:
             last = frames["stand"].row(-1, named=True)
             self.stand = StandStatus(t=last["t"], aoa_deg=float(last["aoa_deg"]), target_deg=float(last["target_deg"]),
@@ -399,6 +430,35 @@ class Recorder:
         if "daq" in frames and "q" in frames["daq"].columns:
             self.q = float(frames["daq"]["q"].mean())  # type: ignore[arg-type]
         return frames
+
+    def _take_taps(self, frame: pl.DataFrame) -> None:
+        """Feed a zero being taken, and keep the ADC health line."""
+        if self.zeroing is not None:
+            self.zeroing[1].append(frame.select(RAW_COLUMNS).to_numpy())
+        last = frame.row(-1, named=True)
+        ok = int(last["adcs_ok"])
+        missing = [f"{'A' if a < 4 else 'B'}{a % 4 + 1}" for a in range(8) if not ok >> a & 1]
+        boards = [b for b in "AB" if all(f"{b}{n}" in missing for n in range(1, 5))]
+        adcs = ("all 8 ADCs answering" if not missing else
+                f"<b style='color:#e57373'>ADCs NOT answering: {', '.join(missing)}</b>"
+                + (f" (sensor board {' and '.join(boards)}: check its ribbon, J4 = A, J5 = B)" if boards else "")
+                + (". Board A sets the frame timing: without it frames barely come" if "A" in boards else ""))
+        working = self.taps.working(np.array([last[c] for c in RAW_COLUMNS], dtype=np.float64))
+        dead = ", ".join(TAP_COLUMNS[i] for i in np.flatnonzero(~working))
+        self.tap_status = (f"{adcs}, since power-up: CRC errors {last['crc_errors']}, missed {last['missed']}, "
+                           f"dropped {last['dropped']}" + (f"<br>off-scale (left out): {dead}" if dead else ""))
+
+    def _finish_zero(self) -> None:
+        assert self.zeroing is not None
+        raw = self.zeroing[1]
+        self.zeroing = None
+        if not raw:
+            self._say("no pressure frames came while zeroing: zero NOT taken (is the PCB streaming?)")
+            return
+        zero = TapZero.from_raw(np.concatenate(raw).astype(np.float64))
+        zero.save(self.paths.tap_zero_file)
+        self.taps = TapCalibration(zero)
+        self._say(f"taps zeroed: {zero.frames} frames averaged, saved to {self.paths.tap_zero_file}")
 
     def health(self, t: float) -> dict[str, DeviceHealth]:
         out = {}
@@ -414,7 +474,7 @@ class Recorder:
     def _check_devices(self, t: float) -> None:
         if self.run is None or self.paused or t < 1.0:
             return
-        dead = [name for name, h in self.health(t).items() if not h.ok]
+        dead = [name for name, h in self.health(t).items() if not h.ok and (name != "taps" or name in self.last_seen)]
         if dead:
             self._pause(f"no data from {', '.join(dead)}")
 
@@ -454,6 +514,14 @@ class Recorder:
             if run is not None and not self.paused:
                 self._pause("surfaces sent to neutral")
             self._say("surfaces to neutral")
+        elif name == "home_surfaces":
+            self.cmd = CONFIG.rig.power_up_deg()
+            self.target = list(self.cmd)
+            if self.phase == "return":
+                self.phase = "idle"  # not back to neutral after all: stay home
+            if run is not None and not self.paused:
+                self._pause("surfaces sent home")
+            self._say("surfaces home")
         elif name == "reset_pcb":
             pcb = self.devices.pcb
             if not hasattr(pcb, "reset"):
@@ -479,6 +547,14 @@ class Recorder:
             else:
                 self.alpha_target = float(args[0])
                 self.devices.stand.go_to(self.alpha_target)
+        elif name == "zero_taps":
+            if not self.devices.on["taps"]:
+                self._say("the PCB is off: no taps to zero")
+            elif run is not None and not self.paused:
+                self._say("zero the taps between runs (or paused), with the tunnel off")
+            else:
+                self.zeroing = (t + ZERO_S, [])
+                self._say(f"zeroing the taps over {ZERO_S:g} s: the tunnel must be off")
 
     def _start_run(self, plan_id: str, inputs: RunInputs, t: float) -> None:
         schedule_file = self.paths.schedule_file(plan_id)
@@ -742,7 +818,11 @@ class Recorder:
             "temp_c": run.inputs.temp_c, "p_atm_pa": run.inputs.p_atm_pa, "rho_kg_m3": rho,
             "p_ref_pa": None,  # TODO: what the transducers' reference side connects to
             "alpha_offset_deg": None,  # TODO: measured on the day
-            "loadcell_cal_file": None, "tap_cal_file": None,  # TODO: which files
+            "loadcell_cal_file": None,  # TODO: which file
+            "tap_cal_file": None,  # TODO: per-sensor sensitivities; the nominal one is in rig_params
+            # the wind-off zero the tick rows' tap pressures used (the raw frames are in the taps stream)
+            "tap_zero": None if self.taps.zero is None else {
+                "time": self.taps.zero.time, "frames": self.taps.zero.frames, "volts": list(self.taps.zero.volts)},
             "tap_layout": file_hash(TAP_LAYOUT_FILE),
             "devices": self.specs,
             "rig_params": CONFIG.rig.model_dump(mode="json"),
@@ -767,22 +847,35 @@ class Recorder:
             "stand_state": stand.state if stand else None,
             "stand_homed": stand.homed if stand else None,
             "pcb_samples": frames["pcb"].height if "pcb" in frames else 0,
+            "tap_samples": frames["taps"].height if "taps" in frames else 0,
             "daq_samples": frames["daq"].height if "daq" in frames else 0,
             **{f"cmd_{k:02d}": c for k, c in enumerate(self.cmd)},
             **{f"target_{k:02d}": c for k, c in enumerate(self.target)},
         }
         means_daq = column_means(frames.get("daq"))
-        means_pcb = column_means(frames.get("pcb"))
         row["q"] = means_daq.get("q")
         row["temp_c"] = means_daq.get("temp_c")
         for c in LOAD_COLUMNS:
             row[c] = means_daq.get(c)
-        for c in TAP_COLUMNS:
-            row[c] = means_pcb.get(c)
+        raw = raw_means(frames.get("taps"))
+        if raw is not None:
+            self.tap_view.append(raw)
+            self.taps_working = self.taps.working(raw)
+        pressures = None if raw is None or self.taps.zero is None else self.taps.pascals(raw).tolist()
+        for i, c in enumerate(TAP_COLUMNS):
+            row[c] = None if pressures is None else pressures[i]
         return row
 
+    def _tap_view(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """The live tap view: the 48 taps [Pa] over TAP_VIEW_TICKS, and which are working (not off-scale)."""
+        if not self.tap_view:
+            return None, None
+        raw = np.mean(self.tap_view, axis=0)
+        return self.taps.pascals(raw), self.taps.working(raw)
+
     def _publish(self, t: float, row: dict[str, Any]) -> None:
-        taps = [row[c] for c in TAP_COLUMNS if row[c] is not None]
+        # the working taps only: an off-scale sensor reads -15 kPa and would swamp the mean
+        taps = [row[c] for c, ok in zip(TAP_COLUMNS, self.taps_working, strict=True) if ok and row[c] is not None]
         nan = math.nan
         self.plot.append((t, row["alpha"] if row["alpha"] is not None else nan, self.alpha_target,
                           1.0 if row["steady"] else 0.0, row["fz"] if row["fz"] is not None else nan,
@@ -794,6 +887,8 @@ class Recorder:
         names = ["t", "alpha", "alpha_target", "steady", "fz", "my", "q", "taps_mean"]
         plot = {n: array[:, i] for i, n in enumerate(names)}
         plot["cmd"] = array[:, len(names):]
+        plot["taps_rolling"] = pl.Series(plot["taps_mean"], nan_to_null=True).rolling_mean(
+            TAP_ROLLING_TICKS, min_samples=1).fill_null(nan).to_numpy()
         run = self.run
         left = math.nan
         if run is not None and not self.paused and self.phase in ("settle", "hold", "no_commands"):
@@ -803,6 +898,9 @@ class Recorder:
         messages = list(self.messages)
         if self.writer is not None and self.writer.error:
             messages.append(f"WRITE ERROR: {self.writer.error}")
+        if self.devices.on["taps"] and "taps" in self.last_seen and t - self.last_seen["taps"] > STALL_S["taps"]:
+            self.tap_view.clear()  # stale: show nothing rather than an old frame as if live
+        taps_pa, taps_working = self._tap_view()
         snapshot = Snapshot(
             session=self.session, t=t, phase=self.phase, paused=self.paused, pause_reason=self.pause_reason,
             run=run.run if run else "", plan_id=run.plan_id if run else "",
@@ -810,6 +908,8 @@ class Recorder:
             label=run.segment.label if run else "", phase_left_s=left, alpha_target=self.alpha_target,
             stand=self.stand, stand_log=self.devices.stand.log(), pcb_log=self.devices.pcb.log(), health=self.health(t), cmd=list(self.cmd),
             target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
+            taps_pa=taps_pa, taps_working=taps_working, tap_zero=self.taps.zero.time if self.taps.zero else "",
+            tap_zeroing=self.zeroing is not None, tap_status=self.tap_status,
         )
         with self._lock:
             self._snapshot = snapshot

@@ -18,9 +18,10 @@ import polars as pl
 from src.config import CONFIG, RigParams
 from src.data.tunnel import meta, run_stream, segments, steady_points
 from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.taps import ADC_FULL_SCALE, RAW_COLUMNS
 
 MARGIN_S: float = 2.0  # stream data kept either side of the run, to see its start and end
-STREAM_GAP_S: dict[str, float] = {"pcb": 0.1, "daq": 0.05, "stand": 0.25}  # a longer silence is reported
+STREAM_GAP_S: dict[str, float] = {"pcb": 0.1, "taps": 0.1, "daq": 0.05, "stand": 0.25}  # longer silences are reported
 TICK_LATE_MS: float = 1.0  # a tick served later than this counts as late
 PULSE_TOL_US: int = 2  # the PCB's output pulse may differ from the commanded one by rounding only
 ALPHA_TOL_DEG: float = 0.2  # measured alpha within this of its target during holds
@@ -61,7 +62,7 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
     m = meta(paths, run)
     result = RunCheck(run=run, meta=m, segments=segments(paths, run), steady=steady_points(paths, run),
                       t0=float(m["t_start"]))
-    for name in ("tick", "pcb", "daq", "stand"):
+    for name in ("tick", "pcb", "taps", "daq", "stand"):
         try:
             frame = run_stream(paths, run, name, MARGIN_S).collect().sort("t")
         except Exception:  # no files of that stream in the session: the device was off
@@ -125,7 +126,12 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
         add(Check("Alpha in holds", None, "stand off: alpha set by hand"))
 
     # --- sensor channels ---
-    for name, prefix in (("pcb", "tap_"), ("daq", "f"), ("daq", "m")):
+    taps = result.streams.get("taps")
+    if taps is not None:
+        add(_taps_check(taps.filter(pl.col("run") == run)))
+    else:
+        add(Check("Taps", None, "no pressure frames recorded"))
+    for name, prefix in (("daq", "f"), ("daq", "m")):
         frame = result.streams.get(name)
         if frame is None:
             continue
@@ -135,25 +141,44 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
         inside = frame.filter(pl.col("run") == run).select(columns)
         bad_values = [c for c in columns if inside[c].is_null().any() or inside[c].is_nan().any()]
         flat = [c for c in columns if float(inside[c].std() or 0.0) < FLAT_STD]  # type: ignore[arg-type]
-        label = "Taps" if prefix == "tap_" else "Load cell " + ("forces" if prefix == "f" else "moments")
+        label = "Load cell " + ("forces" if prefix == "f" else "moments")
         problems = ([f"empty or NaN: {', '.join(bad_values)}"] if bad_values else []) + \
                    ([f"flat (stuck?): {', '.join(flat)}"] if flat else [])
         add(Check(label, not problems, "; ".join(problems) or f"{len(columns)} channels all live"))
-    if "pcb" in result.streams and not any(c.startswith("tap_") for c in result.streams["pcb"].columns):
-        add(Check("Taps", None, "the PCB sends no pressures yet"))
     return result
+
+
+def _taps_check(taps: pl.DataFrame) -> Check:
+    """The 48 tap channels over the run: none off-scale or stuck, no frames lost, no CRC errors."""
+    if taps.is_empty():
+        return Check("Taps", False, "no pressure frames during the run")
+    columns = [RAW_COLUMNS[c] for c in CONFIG.rig.tap_channels]
+    raw = taps.select(columns)
+    off_scale = [c for c in columns if int(raw[c].abs().max() or 0) >= ADC_FULL_SCALE]  # type: ignore[arg-type]
+    flat = [c for c in columns if float(raw[c].std() or 0.0) == 0.0 and c not in off_scale]  # type: ignore[arg-type]
+    lost = int((taps["frame"].cast(pl.Int64).diff().drop_nulls() - 1).sum())
+    crc = int(taps["crc_errors"].max() - taps["crc_errors"].min())  # type: ignore[operator]
+    problems = ([f"off-scale: {', '.join(off_scale)}"] if off_scale else []) + \
+               ([f"stuck: {', '.join(flat)}"] if flat else []) + \
+               ([f"{lost} frames lost"] if lost else []) + ([f"{crc} CRC errors"] if crc else [])
+    return Check("Taps", not problems, "; ".join(problems) or f"{len(columns)} taps live, no frames lost")
 
 
 def _pulse_check(tick: pl.DataFrame, pcb: pl.DataFrame, rig: RigParams) -> Check:
     """In steady holds, the pulse the PCB reported on each header against the one the tick's commands map to."""
-    held = tick.filter(pl.col("steady")).select("t", *[f"cmd_{k:02d}" for k in range(rig.n_surfaces)])
-    if held.is_empty() or pcb.is_empty():
+    # A status line carries a command sent a tick or two before it arrived: only compare lines whose last few ticks
+    # were all steady, so the edges of a hold (the next ramp already sent) do not count.
+    settled = pl.col("steady") & pl.col("steady").shift(1) & pl.col("steady").shift(2) & pl.col("steady").shift(3)
+    ticks = tick.select("t", settled.fill_null(False).alias("settled"), *[f"cmd_{k:02d}" for k in range(rig.n_surfaces)])
+    if not ticks["settled"].any() or pcb.is_empty():
         return Check("PCB output = command", None, "no steady holds to compare")
-    joined = pcb.join_asof(held, on="t", strategy="backward", tolerance=0.05).drop_nulls("cmd_00")
+    joined = (pcb.join_asof(ticks, on="t", strategy="backward", tolerance=0.05)
+              .filter(pl.col("settled").fill_null(False)))
     if joined.is_empty():
         return Check("PCB output = command", None, "no PCB status lines inside the holds")
-    commanded = np.array([rig.servo_us(row) for row in joined.select(f"cmd_{k:02d}" for k in range(rig.n_surfaces))
-                         .rows()])
+    rows = joined.select(f"cmd_{k:02d}" for k in range(rig.n_surfaces)).rows()
+    pulses = {row: rig.servo_us(list(row)) for row in set(rows)}  # holds repeat one command: map each once
+    commanded = np.array([pulses[row] for row in rows])
     reported = joined.select(f"us_{k:02d}" for k in range(rig.n_surfaces)).to_numpy().astype(float)
     error = np.abs(reported - commanded).max(axis=0)
     worst = int(error.argmax())

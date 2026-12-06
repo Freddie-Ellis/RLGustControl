@@ -101,6 +101,19 @@ def tap_positions() -> dict[str, dict[str, str]]:
 
 
 TAP_POSITIONS = tap_positions()
+# ADC channels (8 * adc + channel) read off-scale on 6 Dec 2026, wind off: a broken or unplugged sensor
+OFF_SCALE_CHANNELS: frozenset[int] = frozenset({8 * 5 + 5, 8 * 7 + 2})
+
+
+def adc_channel(channel: int) -> str:
+    adc, c = divmod(channel, 8)
+    board = f"board {'A' if adc < 4 else 'B'} ADC {adc % 4 + 1}"
+    return (f"ADC {adc} ({board}) channel {c} = taps adc{adc}_ch{c}"
+            + (". OFF-SCALE on 6 Dec 2026 (-39 mV, wind off): sensor broken or unplugged" if channel in
+               OFF_SCALE_CHANNELS else "")
+            + ". TODO: provisional (tap i = the i-th wired channel) until the tap-to-channel table")
+
+
 TAPS = {
     f"tap_{i:02d}": {
         **TAP_POSITIONS.get(f"tap_{i:02d}", {}),
@@ -108,31 +121,49 @@ TAPS = {
         "make / model": "GZP160-010S, 10 kPa piezoresistive bridge, 2.5 V excitation (LP5907)",
         "signal type": "Bridge voltage, about 25 mV full scale; read differentially by a 24-bit ADC",
         "device": "TI ADS131M08 (8 per system, shared 8.192 MHz clock and SYNC) -> " + PCB,
-        "channel": "TODO: tap-to-ADC-channel table from the sensor-board schematic",
-        "sample rate": "TODO: firmware does not read the ADCs yet (1-2 kSPS suggested; up to 32 kSPS)",
-        "range": "10 kPa sensor; ADC +-39 mV at gain 32 (suggested)",
-        "resolution": "24-bit ADC",
-        "calibration": "V = n * 1.25 / (G * 2^23); p = (V - V0) / S. TODO: S (V/kPa) per channel",
-        "zero": "Wind-off zero V0 per channel (offsets differ by several mV)",
-        "code": "TODO: the PCB firmware streams no pressures yet; the pcb stream will carry them",
+        "channel": adc_channel(CONFIG.rig.tap_channels[i]),
+        "sample rate": "500 (every ADC conversion, firmware 'P 500'; OSR 8192)",
+        "saved at": "every conversion, raw (taps/*.parquet, adc<a>_ch<c>, all 64 channels); per-tick mean in Pa "
+                    "(tick tap_xx, 100 Hz, once the taps are zeroed)",
+        "range": "10 kPa sensor; ADC +-39 mV at gain 32 (firmware GAIN_32_ALL)",
+        "resolution": "24-bit ADC: 0.15 uV per code. Noise 0.7 uV rms = 0.3 Pa rms at the nominal sensitivity "
+                      "(measured 6 Dec 2026, wind off, 500 Hz)",
+        "anti-alias": "The ADC's sinc3 digital filter (OSR 8192, 500 SPS)",
+        "calibration": "V = n * 1.25 / (32 * 2^23); p = (V - V0) / S, S = 2.5 uV/Pa nominal (25 mV over 10 kPa, "
+                       "CONFIG.rig.tap_sensitivity_v_per_pa). TODO: S and its sign per sensor: the wind-off offsets "
+                       "alternate + - + - + - over channels 1-6 on every ADC (6 Dec 2026), as if every other "
+                       "bridge were wired the other way round",
+        "zero": "Wind-off zero V0 per channel (offsets 1-3 mV): Zero taps button in the Wind Tunnel tab (2 s mean, "
+                "<day>/tap_zero.json, copied into each run's meta.json)",
+        "code": "src/hw/pcb/pcb.ino (ADS131M08 driver, P lines) -> src/hw/tunnel/devices.py SerialPcb.drain_taps "
+                "-> src/hw/tunnel/taps.py TapCalibration",
     } for i in range(CONFIG.rig.n_taps)
 }
 
+HEADERS_CHECKED: frozenset[int] = frozenset({2, 7, 8})  # surfaces whose header was confirmed on the model
 SURFACES = {
     f"cmd_{k:02d}": {
         "physical source": "Recorder -> PCB -> servo header S" + str(CONFIG.rig.servo_headers[k]),
-        "make / model": "MG90S-class servo (labelled MF90)",
+        "make / model": "MG90S-class 180 deg positional servo (labelled MF90). Step test 6 Dec 2026: steps and holds",
         "signal type": "50 Hz servo PWM, pulse width in us",
         "device": PCB + " (MCPWM, firmware src/hw/pcb)",
         "channel": f"Header S{CONFIG.rig.servo_headers[k]}, GPIO {SERVO_GPIO[CONFIG.rig.servo_headers[k] - 1]} "
-                   "(TODO: headers to surfaces until the wings are wired)",
+                   + ("(checked on the model 6 Dec 2026)" if k in HEADERS_CHECKED else "(TODO: check on the model)"),
         "saved at": "every tick (tick cmd_xx, deg) and the pulse the PCB output (pcb us_xx, every 20 ms)",
-        "resolution": "about 0.9 deg (5 us servo dead band)",
+        "range": f"{CONFIG.rig.min_deg[k]:g} to {CONFIG.rig.max_deg[k]:g} deg (CONFIG.rig travel: the servo limits; "
+                 "splitters open one way, upper up and lower down. TODO: each surface's wall, measured on the model)",
+        "resolution": "about 0.5 deg (5 us servo dead band)",
         "calibration": f"us = {CONFIG.rig.servo_neutral_us[k]} + {CONFIG.rig.servo_us_per_deg[k]:.3f} * deg "
-                       "(nominal 1500 us centre, 1000/2000 us = -+90 deg; TODO: trim on the model, CONFIG.rig)",
-        "code": "src/hw/tunnel/recorder.py -> SerialPcb.command: a U line every 10 ms; firmware clamps to 1000-2000 us",
-        "zero": "At power-up and on a watchdog trip the servo goes to its neutral pulse: the last N the recorder "
-                "sent (CONFIG.rig.servo_neutral_us), 1500 us until trimmed. Seen on the bench 3 Dec 2026",
+                       "(spec sheet: 1500 us centre, 500/2500 us = -+90 deg; 1000-2000 us gave about 90 deg on the bench; "
+                       "TODO: trim and measure on the model, CONFIG.rig)",
+        "code": "src/hw/tunnel/recorder.py -> SerialPcb.command: a U line every 10 ms; firmware clamps to 500-2500 us "
+                "and to this channel's own limits, " + "{}-{} us".format(*CONFIG.rig.servo_limits_us()[CONFIG.rig.servo_headers[k] - 1])
+                + " (L command, saved in flash, sent from CONFIG.rig.servo_limits_us on every connect)",
+        "zero": f"0 deg = flush = {CONFIG.rig.servo_neutral_us[k]} us. At power-up, on Stop recording and on the "
+                f"HOME button the servo goes to its power-up pulse, "
+                f"{CONFIG.rig.power_up_pulses()[CONFIG.rig.servo_headers[k] - 1]} us (CONFIG.rig.power_up_pulses, the "
+                "PCB's N; part open where a surface would jam on the servo's power-on kick). On a watchdog trip it goes "
+                "flush (the PCB's W, sent from CONFIG.rig on connect). Power USB first, then the servo supply",
         "notes": "Applied within one 20 ms PWM frame; MG90S moves about 0.09 s per 60 deg at 5 V. Power USB first, "
                  "then the servo supply: unpowered ESP32 = no pulse = limp servos",
     } for k in range(CONFIG.rig.n_surfaces)
@@ -151,7 +182,10 @@ SERVO_POWER = {
         "physical source": "Bench supply into screw terminal J1, 5.0 V, about 3 A current limit; 5 A resettable "
                            "fuse F1",
         "device": "Not read by the PCB: read off the bench supply",
-        "notes": "TODO: measure servo current under tunnel load. Limp servos = fuse or current limit tripped",
+        "notes": "TODO: measure servo current under tunnel load. Limp servos = fuse or current limit tripped. "
+                 "A lower limit collapsed the rail to 1.7 V at power-up (servos stalled on stops, 6 Dec 2026) and the "
+                 "starved servos then jittered or spun. 8 front servos idle at 1500 us: 0.14 A. Humming servos that "
+                 "do not move = check the supply voltage first",
     } for name in ("servo_v", "servo_a")
 }
 SAFETY = {
@@ -172,8 +206,9 @@ CHANNELS: dict[str, dict[str, str]] = {**TIME, **STAND, **TUNNEL, **LOAD_CELL, *
 # Timing tab: item -> {column letter: text}
 TIMING: dict[str, dict[str, str]] = {
     "DAQ sample rate (taps, load cell)": {
-        "F": "Taps are on the PCB now (ADS131M08: 1-2 kSPS suggested, up to 32 kSPS); the NI USB-6251 has the load "
-             "cell (and q, temperature if plugged in). TODO: both rates",
+        "F": "Taps: 500 Hz, every ADC conversion of all 64 channels streamed raw over the PCB's USB (firmware "
+             "'P 500'; at 1000 Hz the ESP32 kept up with only ~860 frames/s, 6 Dec 2026). The NI USB-6251 has the "
+             "load cell (and q, temperature if plugged in). TODO: its rate",
     },
     "Actuator delay": {"F": "Board guide: a command lands within one 20 ms PWM frame. TODO: measure (run A6)"},
     "Servo lag (time constant)": {

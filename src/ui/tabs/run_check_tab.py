@@ -45,6 +45,7 @@ class RunCheckTab(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.paths = DayPaths()
+        self._shown: tuple[str, Path, float] | None = None  # the run on screen and its meta.json's time
         self.day = QLineEdit(str(self.paths.root))
         self.day.editingFinished.connect(self.refresh)
         self.run_box = QComboBox()
@@ -88,6 +89,10 @@ class RunCheckTab(QWidget):
             plot.setLabel("left", title)
             plot.showGrid(x=True, y=True, alpha=0.3)
             plot.addLegend(offset=(5, 5), labelTextSize="7pt")
+            # Draw about one point per pixel, not every sample: drawing long curves holds Python's lock, and the
+            # recorder's 100 Hz tick (another thread of this process) waited up to 2 s behind it (6 Dec 2026)
+            plot.setDownsampling(auto=True, mode="peak")
+            plot.setClipToView(True)
             if row:
                 plot.setXLink(self.panels[0])
             self.panels.append(plot)
@@ -103,7 +108,9 @@ class RunCheckTab(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        """Reread the day's recorded runs; keep the selected run if it is still there (newest first)."""
+        """Reread the day's recorded runs; keep the selected run if it is still there (newest first). The shown run
+        is only redrawn if its meta.json changed since (it ended, or a new run is selected): flicking between tabs
+        costs nothing."""
         self.paths = DayPaths(Path(self.day.text()))
         current = self.run_box.currentText()
         runs = sorted(self.paths.recorded_runs(), key=lambda r: (self.paths.run_dir(r) / "meta.json").stat().st_mtime,
@@ -114,9 +121,15 @@ class RunCheckTab(QWidget):
         self.run_box.blockSignals(False)
         if current in runs:
             self.run_box.setCurrentText(current)
-        self._show_run(self.run_box.currentText())
+        run = self.run_box.currentText()
+        if not run or self._version(run) != self._shown:
+            self._show_run(run)
+
+    def _version(self, run: str) -> tuple[str, Path, float]:
+        return run, self.paths.root, (self.paths.run_dir(run) / "meta.json").stat().st_mtime
 
     def _show_run(self, run: str) -> None:
+        self._shown = self._version(run) if run else None
         for plot in self.panels:
             plot.clear()
         if not run:
@@ -210,16 +223,18 @@ class RunCheckTab(QWidget):
         else:
             _note(loads, "no load cell data (DAQ off)")
 
-        frame = result.streams.get("pcb")
+        frame = result.streams.get("tick")  # the taps in Pa, per tick (the taps stream holds the raw 500 Hz frames)
         tap_columns = [c for c in frame.columns if c.startswith("tap_")] if frame is not None else []
-        if frame is not None and tap_columns:
+        values = frame.select(tap_columns).cast(pl.Float64).to_numpy() if frame is not None and tap_columns else None
+        if frame is not None and values is not None and np.isfinite(values).any():
             t = (frame["t"] - t0).to_numpy()
-            values = frame.select(tap_columns).to_numpy()
             for k in range(values.shape[1]):
-                taps.plot(t, values[:, k], pen=pg.mkPen((150, 150, 150, 60)))
-            taps.plot(t, np.nanmean(values, axis=1), pen=series_pen(4, 2), name="mean")
+                taps.plot(t, values[:, k], pen=pg.mkPen((150, 150, 150, 60)), connect="finite")
+            counts = np.isfinite(values).sum(axis=1)
+            mean = np.where(counts > 0, np.nansum(values, axis=1) / np.maximum(counts, 1), np.nan)
+            taps.plot(t, mean, pen=series_pen(4, 2), name="mean", connect="finite")
         else:
-            _note(taps, "no tap pressures yet")
+            _note(taps, "no tap pressures (PCB off, or the taps were not zeroed)")
 
 
 def _note(plot: pg.PlotItem, text: str) -> None:

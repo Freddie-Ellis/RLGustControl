@@ -6,7 +6,7 @@
 Every row of every stream carries run, segment, phase and steady, so most questions are a filter:
 
     stream(day, "tick").filter(pl.col("steady"), pl.col("plan_id") == "D3")      steady 100 Hz rows of D3
-    stream(day, "pcb").filter(pl.col("run").is_null())                           taps between runs (transients)
+    stream(day, "taps").filter(pl.col("run").is_null())                          raw taps between runs (transients)
     run_stream(day, "B13", "daq")                                                B13's DAQ rows, with margins
 
 `steady_points` gives one row per segment: the means of the tick columns over its hold window, which is what
@@ -25,7 +25,8 @@ RUN_MARGIN_S: float = 2.0  # run_stream's default: this much before and after th
 
 
 def stream(paths: DayPaths, name: str, session: str | None = None) -> pl.LazyFrame:
-    """Every chunk of one stream (daq, pcb, stand, tick) over all sessions (or one), with a `session` column."""
+    """Every chunk of one stream (daq, pcb, taps, stand, tick) over all sessions (or one), with a `session` column.
+    The taps stream is raw ADC codes: src/hw/tunnel/taps.py TapCalibration turns them into pressures."""
     pattern = paths.continuous_dir / (session or "*") / name / "*.parquet"
     return pl.scan_parquet(pattern, include_file_paths="path", missing_columns="insert",
                            extra_columns="ignore").with_columns(

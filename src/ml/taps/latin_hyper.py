@@ -25,9 +25,11 @@ from src.config import CONFIG
 
 CASES_DIR: Path = Path(__file__).parent / "cfd_cases"
 
-# The wing itself is defined once, in src/config.py.
-ACTUATOR_MIN_DEG: float = CONFIG.rig.actuator_min_deg
-ACTUATOR_MAX_DEG: float = CONFIG.rig.actuator_max_deg
+# The wing itself is defined once, in src/config.py. The surface ranges here are the CFD mesh's, not the rig's
+# (CONFIG.rig travel is the servo limits).
+ACTUATOR_MIN_DEG: float = -50
+ACTUATOR_MAX_DEG: float = 50
+SPLITTER_MAX_DEG: float = 70  # the CFD mesh's largest splitter opening
 AOA_MIN_DEG: float = 0
 AOA_MAX_DEG: float = 25
 NOMINAL_AOA_DEG: float = 10.0  # TODO: confirm. AoA the wing normally flies at
@@ -85,8 +87,8 @@ def actuator_input(k: int) -> DesignInput:
     if k in rig.splitter_surfaces:
         return DesignInput(
             name=actuator_name(k),
-            lower=float(rig.min_deg[k]),  # closed: flush with the wing
-            upper=rig.splitter_max_deg,
+            lower=0.0,  # closed: flush with the wing
+            upper=SPLITTER_MAX_DEG,
             open_min=SPLITTER_MIN_OPEN_DEG,
         )
     if k in rig.leading_edge_surfaces:

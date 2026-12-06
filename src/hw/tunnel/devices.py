@@ -3,7 +3,8 @@
     stand   the alpha stand: the Arduino linear actuator (src/hw/linactuator), USB serial. Streams status lines
             (ST,...) once the recorder sends 'r <ms>'; takes an angle, 'x' (stop) and 'h' (home)
     pcb     the team's PCB (ESP32-S3, firmware src/hw/pcb), native USB: the 12 servo commands out (pulse widths,
-            from CONFIG.rig's servo calibration), its status lines in; the 48 tap pressures in once wired (TODO)
+            from CONFIG.rig's servo calibration), its status lines in (drain) and the raw pressure frames of all 64
+            ADC channels in (drain_taps; calibrated in taps.py)
     daq     the load cell (6 bridges), maybe q and air temperature
             TODO: make, model and driver (photos pending); only the mock exists
 
@@ -28,13 +29,15 @@ import torch
 
 from src.config import CONFIG
 from src.hw.mock import MockTunnelIO, MockTunnelParams
+from src.hw.tunnel.taps import RAW_COLUMNS, TAP_RATE_HZ, TAPS_SCHEMA, parse_frame, raw_from_pascals
 
 type Clock = Callable[[], float]
 
 STAND_BAUD: int = 115200
 STAND_STATUS_MS: int = 50  # the stand's status stream period (firmware 'r <ms>')
 PCB_BAUD: int = 115200  # native USB ignores it
-PCB_STATUS_MS: int = 20  # the PCB's status stream period (firmware 'r <ms>'): its heartbeat until the taps stream
+PCB_STATUS_MS: int = 20  # the PCB's status stream period (firmware 'r <ms>'): the servo side's heartbeat
+PCB_LINE_MAX: int = 4096  # bytes without a newline: noise, thrown away
 SERVO_COLUMNS: list[str] = [f"us_{k:02d}" for k in range(CONFIG.rig.n_surfaces)]
 PCB_SCHEMA: dict[str, Any] = {"t": pl.Float64, "ms": pl.UInt32, "armed": pl.Boolean, "watchdog_trips": pl.UInt32,
                               "enabled": pl.Boolean, **dict.fromkeys(SERVO_COLUMNS, pl.UInt16)}
@@ -46,7 +49,7 @@ MOCK_POLL_GAP_S: float = 0.004  # drains closer than this after a simulation sha
 MOCK_RATE_HZ: float = 500.0  # mock PCB and DAQ rate: the mock simulates each sample in Python, 1 kHz costs a third of a tick
 
 LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]
-TAP_COLUMNS: list[str] = [f"tap_{i:02d}" for i in range(CONFIG.rig.n_taps)]
+TAP_COLUMNS: list[str] = [f"tap_{i:02d}" for i in range(CONFIG.rig.n_taps)]  # tick rows: tap pressures [Pa]
 STAND_SCHEMA: dict[str, Any] = {"t": pl.Float64, "ms": pl.UInt32, "count": pl.Int32, "aoa_deg": pl.Float32,
                                 "target_deg": pl.Float32, "state": pl.String, "homed": pl.Boolean}
 
@@ -82,10 +85,16 @@ class Stand(Device, Protocol):
 
 
 class Pcb(Device, Protocol):
+    def drain_taps(self) -> pl.DataFrame | None:
+        """The pressure frames since the last call (TAPS_SCHEMA: raw codes of all 64 ADC channels), or None."""
+        ...
     def command(self, deg: list[float]) -> None:
         """Every servo [n_surfaces], in degrees. Sent every control tick: the PCB's watchdog needs it."""
         ...
     def neutral(self) -> None: ...
+    def home(self) -> None:
+        """Every servo to its power-up (home) position and left there: the last thing sent on Stop."""
+        ...
     def log(self) -> list[str]:
         """Its recent non-status output, oldest first."""
         ...
@@ -257,6 +266,7 @@ PCB_HEAL_S: tuple[float, float, float, float] = (1.0, 3.0, 6.0, 15.0)  # quiet t
 # probably Windows suspending the idle device); a reopen or a reset brings it back.
 PCB_RESET_USB_ID: tuple[int, int] = (0x1A86, 0x55D3)  # the dev kit's CH343 port (VID, PID): its RTS line resets the ESP32
 PCB_BOOT_S: float = 3.0  # after a reset the native USB port disappears and comes back
+PCB_TAP_ASK_S: float = 2.0  # no pressure frame this long while the board answers: ask for the stream again
 
 
 def pcb_reset_port() -> str | None:
@@ -288,7 +298,11 @@ def reset_pcb_board() -> str:
 
 
 class SerialPcb:
-    """The PCB over USB serial: servo pulse widths out every tick, its status lines in (timestamped on arrival).
+    """The PCB over USB serial: servo pulse widths out every tick, its status lines and pressure frames in
+    (timestamped on arrival; the frames also carry the ESP32's own microsecond clock).
+
+    Reads in chunks, not readline(): pyserial's readline() goes a byte at a time and managed only ~190 of the 500
+    pressure frames a second (6 Dec 2026).
 
     Heals itself: if the status lines stop, it asks for them again, then reopens the port, then resets the board
     (PCB_HEAL_S), logging each step to the PCB log pane. The recorder pauses any run meanwhile (the stream stalls)."""
@@ -302,9 +316,12 @@ class SerialPcb:
         self._lock = threading.Lock()  # rows and log
         self._io = threading.Lock()  # the port: writes from the tick, reopen from the reader
         self._rows: list[tuple[Any, ...]] = []
+        self._taps: list[tuple[Any, ...]] = []
         self._log: deque[str] = deque(maxlen=STAND_LOG_LINES)
         self._serial = self._open()
         self._last_line = clock()
+        self._last_tap = clock()  # the last pressure frame, or when the stream was last asked for
+        self._tap_asks = 0
         self._stage = 0  # how far the healing has gone since the last line
         self._running = True
         self._thread = threading.Thread(target=self._read, name="pcb-serial", daemon=True)
@@ -337,9 +354,15 @@ class SerialPcb:
         return True
 
     def _hello(self) -> None:
-        """Neutral pulses and the status stream: sent on connecting, after a reopen and after the board restarts."""
-        self._send("N " + " ".join(str(u) for u in CONFIG.rig.servo_us([0.0] * CONFIG.rig.n_surfaces)))
+        """Each servo's limits, its power-up and watchdog pulses and the status stream: sent on connecting, after a
+        reopen and after the board restarts. The limits go first, so the pulses are already inside them. A watchdog
+        trip sends the surfaces flush (0 deg); a power-up parks them clear of the stops (CONFIG.rig.power_up_us)."""
+        for channel, (lo, hi) in enumerate(CONFIG.rig.servo_limits_us()):
+            self._send(f"L {channel} {lo} {hi}")
+        self._send("N " + " ".join(str(u) for u in CONFIG.rig.power_up_pulses()))
+        self._send("W " + " ".join(str(u) for u in CONFIG.rig.servo_us([0.0] * CONFIG.rig.n_surfaces)))
         self._send(f"r {PCB_STATUS_MS}")
+        self._send(f"P {TAP_RATE_HZ}")
 
     def _note(self, text: str) -> None:
         with self._lock:
@@ -354,34 +377,59 @@ class SerialPcb:
                     self._log.append(f"[recorder] PCB write failed: {error}")
 
     def _read(self) -> None:
+        pending = b""
         while self._running:
             try:
-                raw = self._serial.readline()
+                chunk = self._serial.read(max(1, self._serial.in_waiting))
             except Exception as error:  # the port went away (unplugged, board resetting): heal() reopens it
-                raw = b""
+                chunk, pending = b"", b""
                 if self._stage == 0:
                     self._note(f"PCB read failed: {error}")
                 time.sleep(0.2)
-            if raw:
+            if chunk:
                 t = self.clock()
-                self._last_line = t
-                if self._stage:
-                    self._note("PCB answering again")
-                self._stage = 0
-                line = raw.decode("ascii", errors="replace").strip()
-                row = parse_pcb_status(line, t)
-                with self._lock:
-                    if row is not None:
-                        self._rows.append(row)
-                    else:
-                        self._log.append(f"{t:9.2f}  {line}")
-                if line.startswith("=== PCB servo controller"):  # it restarted: neutral and stream are reset
-                    self._hello()
+                *lines, pending = (pending + chunk).split(b"\n")
+                if len(pending) > PCB_LINE_MAX:
+                    pending = b""
+                if lines:
+                    self._last_line = t
+                    if self._stage:
+                        self._note("PCB answering again")
+                    self._stage = 0
+                for raw in lines:
+                    self._take(raw.decode("ascii", errors="replace").strip(), t)
             self._heal()
 
+    def _take(self, line: str, t: float) -> None:
+        if line.startswith("P,"):
+            frame = parse_frame(line, t)
+            if frame is not None:
+                self._last_tap = t
+                self._tap_asks = 0
+                with self._lock:
+                    self._taps.append(frame)
+                return
+        row = parse_pcb_status(line, t)
+        with self._lock:
+            if row is not None:
+                self._rows.append(row)
+            elif line:
+                self._log.append(f"{t:9.2f}  {line}")
+        if line.startswith("=== PCB servo controller"):  # it restarted: neutral and both streams are reset
+            self._hello()
+
     def _heal(self) -> None:
-        quiet = self.clock() - self._last_line
+        now = self.clock()
+        quiet = now - self._last_line
         ask, reopen, reset, give_up = PCB_HEAL_S
+        # The board answers but sends no pressures (seen once straight after a reflash): ask for them again. Only noted
+        # once, as a PCB without its sensor boards never will.
+        if self._stage == 0 and now - self._last_tap > PCB_TAP_ASK_S:
+            if self._tap_asks == 0:
+                self._note(f"no pressure frames for {PCB_TAP_ASK_S:g} s: asking for them again (P {TAP_RATE_HZ})")
+            self._send(f"P {TAP_RATE_HZ}")
+            self._last_tap = now
+            self._tap_asks += 1
         if self._stage == 0 and quiet > ask:
             self._note(f"PCB quiet {quiet:.1f} s: asking for its status stream again")
             self._send(f"r {PCB_STATUS_MS}")
@@ -411,6 +459,11 @@ class SerialPcb:
             rows, self._rows = self._rows, []
         return pl.DataFrame(rows, schema=PCB_SCHEMA, orient="row") if rows else None
 
+    def drain_taps(self) -> pl.DataFrame | None:
+        with self._lock:
+            rows, self._taps = self._taps, []
+        return pl.DataFrame(rows, schema=TAPS_SCHEMA, orient="row") if rows else None
+
     def command(self, deg: list[float]) -> None:
         self._send("U " + " ".join(str(u) for u in CONFIG.rig.servo_us(deg)))
 
@@ -421,9 +474,15 @@ class SerialPcb:
         with self._lock:
             return list(self._log)
 
+    def home(self) -> None:
+        """Every servo to its power-up pulse with the watchdog off (the firmware's H): left parked when the laptop lets
+        go, so nothing moves afterwards and the next power-up finds them already there."""
+        self._send("H")
+
     def close(self) -> None:
-        self.neutral()
-        self._send("r 0")  # stop the status stream: nobody reads it once the port is closed
+        self.home()
+        self._send("r 0")  # stop both streams: nobody reads them once the port is closed
+        self._send("P 0")
         self._running = False
         self._thread.join(timeout=1.0)
         with self._io:
@@ -433,8 +492,8 @@ class SerialPcb:
 # ---- PCB and DAQ mocks (one simulated rig feeds both) ----------------------------------------------------------------
 
 class MockRig:
-    """The mock wind tunnel (src/hw/mock.py), its samples split between the mock PCB (taps) and mock DAQ (loads).
-    The mock stand's angle is its angle of attack."""
+    """The mock wind tunnel (src/hw/mock.py), its samples split between the mock PCB (taps, as the raw codes perfect
+    zero-offset sensors would give) and mock DAQ (loads). The mock stand's angle is its angle of attack."""
 
     def __init__(self, clock: Clock, stand: MockStand | None) -> None:
         self.clock = clock
@@ -442,6 +501,7 @@ class MockRig:
         self.io = MockTunnelIO(CONFIG.rig, MockTunnelParams(q_pa=MOCK_DAQ_Q_PA, alpha_deg=0.0, daq_rate_hz=MOCK_RATE_HZ))
         self.offset = clock()  # the mock's own time starts now
         self._polled = -1.0
+        self._frames = 0
         self.taps: list[pl.DataFrame] = []
         self.loads: list[pl.DataFrame] = []
 
@@ -456,7 +516,14 @@ class MockRig:
         if m == 0:
             return
         t = pl.Series("t", (block.t.to(torch.float64) + self.offset).numpy())
-        self.taps.append(pl.from_numpy(block.taps.numpy(), schema=TAP_COLUMNS).insert_column(0, t))
+        header = pl.DataFrame({
+            "frame": np.arange(self._frames, self._frames + m, dtype=np.uint32),
+            "us": (t.to_numpy() * 1e6).astype(np.uint64), "adcs_ok": np.full(m, 255, dtype=np.uint8),
+            **{c: np.zeros(m, dtype=np.uint32) for c in ("crc_errors", "missed", "dropped")},
+        })
+        self._frames += m
+        raw = pl.from_numpy(raw_from_pascals(block.taps.numpy().astype(np.float64)), schema=RAW_COLUMNS)
+        self.taps.append(pl.concat([header, raw], how="horizontal").insert_column(0, t))
         extra = np.column_stack([np.full(m, block.q), np.full(m, MOCK_TEMP_C)]).astype(np.float32)
         loads = np.hstack([block.loads.numpy(), extra])
         self.loads.append(pl.from_numpy(loads, schema=[*LOAD_COLUMNS, "q", "temp_c"]).insert_column(0, t))
@@ -464,16 +531,34 @@ class MockRig:
 
 
 class MockPcb:
+    """Status lines every PCB_STATUS_MS (the pulses of the last command, never a watchdog trip) and the mock rig's
+    pressure frames."""
+
     def __init__(self, rig: MockRig) -> None:
         self.rig = rig
+        self._us = CONFIG.rig.power_up_pulses()
+        self._last_status = rig.clock()
 
     def drain(self) -> pl.DataFrame | None:
+        rows = []
+        now = self.rig.clock()
+        step = PCB_STATUS_MS / 1000
+        while self._last_status + step <= now:
+            self._last_status += step
+            rows.append((self._last_status, int(self._last_status * 1000) % 2**32, True, 0, True, *self._us))
+        return pl.DataFrame(rows, schema=PCB_SCHEMA, orient="row") if rows else None
+
+    def drain_taps(self) -> pl.DataFrame | None:
         self.rig.poll()
         frames, self.rig.taps = self.rig.taps, []
-        return pl.concat(frames) if frames else None
+        return pl.concat(frames).cast(TAPS_SCHEMA) if frames else None
 
     def command(self, deg: list[float]) -> None:
+        self._us = CONFIG.rig.servo_us(deg)
         self.rig.io.write_surfaces(torch.tensor(deg, dtype=torch.float32))
+
+    def home(self) -> None:
+        self.command(CONFIG.rig.power_up_deg())
 
     def neutral(self) -> None:
         self.rig.io.safe_state()
@@ -511,6 +596,9 @@ class OffDevice:
     def drain(self) -> pl.DataFrame | None:
         return None
 
+    def drain_taps(self) -> pl.DataFrame | None:
+        return None
+
     def go_to(self, deg: float) -> None:
         pass
 
@@ -538,7 +626,7 @@ class Devices:
     stand: Stand
     pcb: Pcb
     daq: Device
-    on: dict[str, bool]  # which of stand, pcb, daq are in use (not OFF)
+    on: dict[str, bool]  # which of stand, pcb, taps (the PCB's pressures), daq are in use (not OFF)
 
     def close(self) -> None:
         for device in (self.pcb, self.daq, self.stand):
@@ -560,4 +648,4 @@ def open_devices(stand: str, pcb: str, daq: str, clock: Clock) -> Devices:
                     else SerialPcb(pcb, clock))
     the_daq: Device = OffDevice() if daq == OFF else MockDaq(rig)  # type: ignore[arg-type]
     return Devices(stand=the_stand, pcb=the_pcb, daq=the_daq,
-                   on={"stand": stand != OFF, "pcb": pcb != OFF, "daq": daq != OFF})
+                   on={"stand": stand != OFF, "pcb": pcb != OFF, "taps": pcb != OFF, "daq": daq != OFF})

@@ -48,7 +48,15 @@ from src.hw.clock import FixedRateClock
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.devices import LOAD_COLUMNS, TAP_COLUMNS, Devices, StandStatus, open_devices
 from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, to_frame
-from src.hw.tunnel.taps import RAW_COLUMNS, TAP_LAYOUT_FILE, ZERO_S, TapCalibration, TapZero, raw_means
+from src.hw.tunnel.taps import (
+    RAW_COLUMNS,
+    TAP_LAYOUT_FILE,
+    ZERO_S,
+    TapCalibration,
+    TapZero,
+    raw_means,
+    tap_channels,
+)
 from src.ml.atomic import atomic_write_text, replace, tmp_path
 
 TICK_DT_S: float = 0.01
@@ -58,6 +66,8 @@ FLUSH_S: float = 5.0  # chunk length of the continuous files
 STALL_S: dict[str, float] = {"pcb": 0.5, "taps": 0.5, "daq": 0.5, "stand": 1.0}
 TAP_VIEW_TICKS: int = 20  # the live tap contour averages this many ticks (0.2 s)
 TAP_ROLLING_TICKS: int = 50  # the live mean-tap plot's rolling mean (0.5 s)
+PRESS_PA: float = 30.0  # a hand-pressed tap: moved at least this (noise is ~0.3 Pa)...
+PRESS_RATIO: float = 3.0  # ...and this many times more than any other tap
 ALPHA_TOL_DEG: float = 0.2  # TODO: the stand locks to ~0.2 mm; confirm on the rig. Reached alpha within this
 ALPHA_TIMEOUT_S: float = 180.0  # a stand move this long pauses the run
 STAND_RETRIES: int = 2  # re-sends of an alpha the stand stopped short of
@@ -224,6 +234,7 @@ class Snapshot:
     tap_zero: str  # when the zero in use was taken ("" if none: taps_pa is then swamped by the sensor offsets)
     tap_zeroing: bool  # a zero is being taken
     tap_status: str  # the PCB's ADC health: which answer, CRC errors, missed and dropped frames
+    tap_pressed: str  # the channel that moved most, for mapping by hand ("" while none stands out)
 
 
 # ---- Recorder -------------------------------------------------------------------------------------------------------
@@ -873,6 +884,18 @@ class Recorder:
         raw = np.mean(self.tap_view, axis=0)
         return self.taps.pascals(raw), self.taps.working(raw)
 
+    def _pressed(self, taps_pa: np.ndarray | None) -> str:
+        """For mapping taps by hand (wind off, zeroed): suck or blow on one tap and this names the sensor channel that
+        moved, and the tap the tap map gives that channel. "" unless one tap stands clear of the rest."""
+        if taps_pa is None or self.taps.zero is None:
+            return ""
+        pa = np.where(self.taps_working, taps_pa, 0.0)
+        i = int(np.argmax(np.abs(pa)))
+        others = np.delete(np.abs(pa), i)
+        if abs(pa[i]) < PRESS_PA or abs(pa[i]) < PRESS_RATIO * float(others.max()):
+            return ""
+        return f"moving: {tap_channels()[i]}  =  {TAP_COLUMNS[i]} in the tap map  ({pa[i]:+.0f} Pa)"
+
     def _publish(self, t: float, row: dict[str, Any]) -> None:
         # the working taps only: an off-scale sensor reads -15 kPa and would swamp the mean
         taps = [row[c] for c, ok in zip(TAP_COLUMNS, self.taps_working, strict=True) if ok and row[c] is not None]
@@ -909,7 +932,7 @@ class Recorder:
             stand=self.stand, stand_log=self.devices.stand.log(), pcb_log=self.devices.pcb.log(), health=self.health(t), cmd=list(self.cmd),
             target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
             taps_pa=taps_pa, taps_working=taps_working, tap_zero=self.taps.zero.time if self.taps.zero else "",
-            tap_zeroing=self.zeroing is not None, tap_status=self.tap_status,
+            tap_zeroing=self.zeroing is not None, tap_status=self.tap_status, tap_pressed=self._pressed(taps_pa),
         )
         with self._lock:
             self._snapshot = snapshot

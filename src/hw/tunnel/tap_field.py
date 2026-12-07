@@ -4,8 +4,9 @@ The planform and its control surfaces come from the CAD (cad/uav/geometry.toml: 
 frame of the tap layout), projected onto x-y and rasterised to a grid seen from above (x aft, y right). Each skin
 (upper, lower) is filled from its own taps by a Gaussian-weighted mean (width SMOOTH_M): smooth, never beyond the
 taps' own range, no bullseyes. A picture to read the flow from live, not a measurement: cells farther than REACH_M
-from every working tap of the skin, and the fuselage strip (no taps there), stay blank. Off-scale taps (a broken or
-unplugged sensor) are left out of the fill.
+from every tap of the skin, and the fuselage strip (no taps there), stay blank. Off-scale taps (a broken or unplugged
+sensor) are left out of the fill, and their neighbours fill their patch: the blank area is set by the layout, so it does
+not change while a sensor drops in and out.
 
 The weights depend only on the layout, so they are built once; each frame is one matrix product.
 """
@@ -25,8 +26,9 @@ from src.hw.tunnel.taps import TAP_LAYOUT_FILE
 WING_GEOMETRY: Path = ROOT / "cad" / "uav" / "geometry.toml"
 GRID_STEP_M: float = 0.003
 SMOOTH_M: float = 0.025  # Gaussian width: about the spacing of neighbouring taps
-REACH_M: float = 0.1  # blank beyond this from the nearest working tap: no extrapolating far
+REACH_M: float = 0.1  # blank beyond this from the nearest tap of the skin: no extrapolating far
 MARGIN_M: float = 0.01  # grid border around the planform
+COLOUR_RANGE_PA: float = 100.0  # the contour's colour scale, +-this (the Wind Tunnel tab can change it live)
 SKINS: dict[int, str] = {0: "upper", 1: "lower"}  # cfd_taps UPPER, LOWER
 MAX_SAMPLES_PER_EDGE: int = 400  # rasterising: a triangle is sampled this finely at most
 
@@ -37,9 +39,8 @@ class SkinField:
     taps: NDArray[np.int64]  # the layout indices (tap_xx) on this skin
     x: NDArray[np.float64]  # their positions [m]
     y: NDArray[np.float64]
-    cells: NDArray[np.int64]  # the grid cells (flat index) on the wing and off the fuselage: the only ones filled
+    cells: NDArray[np.int64]  # the grid cells (flat index) filled: on the wing, off the fuselage, within REACH_M of a tap
     kernel: NDArray[np.float64]  # (len(cells), len(taps)) Gaussian weight of each tap at each cell
-    within: NDArray[np.float64]  # (len(cells), len(taps)) 1 where the tap is within REACH_M of the cell
 
 
 @dataclass(frozen=True)
@@ -58,16 +59,15 @@ class TapField:
 
     def images(self, pa: NDArray[np.float64], working: NDArray[np.bool_]) -> list[NDArray[np.float64]]:
         """Each skin's image for the 48 tap pressures `pa` (layout order), using only the `working` taps; NaN where
-        blank."""
+        blank (and over a whole skin with no working tap)."""
         out = []
         for skin in self.skins:
             use = working[skin.taps].astype(np.float64)
             p = np.where(use > 0, pa[skin.taps], 0.0)
             total = skin.kernel @ use
-            near = skin.within @ use > 0
             image = np.full(self.planform.size, np.nan)
             with np.errstate(invalid="ignore", divide="ignore"):
-                image[skin.cells] = np.where(near & (total > 0), skin.kernel @ p / total, np.nan)
+                image[skin.cells] = np.where(total > 0, skin.kernel @ p / total, np.nan)
             out.append(image.reshape(self.shape))
         return out
 
@@ -117,8 +117,8 @@ def build(layout: Path = TAP_LAYOUT_FILE, geometry_file: Path = WING_GEOMETRY) -
         index = np.flatnonzero(taps["surface"].to_numpy() == surface)
         points = np.column_stack([x_all[index], y_all[index]])
         distance = np.linalg.norm(centres[filled, None, :] - points[None, :, :], axis=2)
-        skins.append(SkinField(name=name, taps=index, x=x_all[index], y=y_all[index], cells=filled,
-                               kernel=np.exp(-0.5 * (distance / SMOOTH_M) ** 2),
-                               within=(distance <= REACH_M).astype(np.float64)))
+        reached = (distance <= REACH_M).any(axis=1)
+        skins.append(SkinField(name=name, taps=index, x=x_all[index], y=y_all[index], cells=filled[reached],
+                               kernel=np.exp(-0.5 * (distance[reached] / SMOOTH_M) ** 2)))
     return TapField(skins=tuple(skins), planform=planform, surfaces=surfaces, y0=float(ys[0]), x0=float(xs[0]),
                     width=float(ys[-1] - ys[0] + GRID_STEP_M), height=float(xs[-1] - xs[0] + GRID_STEP_M))

@@ -9,6 +9,7 @@ problem (False), or not applicable (None: e.g. no stand with the stand off). Thr
 import argparse
 import math
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ import polars as pl
 from src.config import CONFIG, RigParams
 from src.data.tunnel import meta, run_stream, segments, steady_points
 from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.taps import ADC_FULL_SCALE, RAW_COLUMNS
+from src.hw.tunnel.taps import ADC_FULL_SCALE, RAW_COLUMNS, TAP_COLUMNS, tap_channels, tap_index
 
 MARGIN_S: float = 2.0  # stream data kept either side of the run, to see its start and end
 STREAM_GAP_S: dict[str, float] = {"pcb": 0.1, "taps": 0.1, "daq": 0.05, "stand": 0.25}  # longer silences are reported
@@ -26,6 +27,7 @@ TICK_LATE_MS: float = 1.0  # a tick served later than this counts as late
 PULSE_TOL_US: int = 2  # the PCB's output pulse may differ from the commanded one by rounding only
 ALPHA_TOL_DEG: float = 0.2  # measured alpha within this of its target during holds
 FLAT_STD: float = 1e-6  # a channel with less spread than this over the run is stuck
+ZERO_MAX_AGE_MIN: float = 30.0  # a tap zero older than this at the run's start: re-zero (offsets drift)
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,8 @@ class RunCheck:
     segments: pl.DataFrame
     steady: pl.DataFrame
     t0: float  # run start on the session clock: plots use t - t0
-    streams: dict[str, pl.DataFrame] = field(default_factory=dict)  # tick, pcb, daq, stand (only those recorded)
+    streams: dict[str, pl.DataFrame] = field(default_factory=dict)  # tick, pcb, taps, daq, stand (those recorded)
+    dead_taps: list[int] = field(default_factory=list)  # taps off-scale during the run (index into TAP_COLUMNS)
     checks: list[Check] = field(default_factory=list)
 
 
@@ -128,7 +131,9 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
     # --- sensor channels ---
     taps = result.streams.get("taps")
     if taps is not None:
-        add(_taps_check(taps.filter(pl.col("run") == run)))
+        check, result.dead_taps = _taps_check(taps.filter(pl.col("run") == run))
+        add(check)
+        add(_zero_check(m))
     else:
         add(Check("Taps", None, "no pressure frames recorded"))
     for name, prefix in (("daq", "f"), ("daq", "m")):
@@ -148,20 +153,39 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
     return result
 
 
-def _taps_check(taps: pl.DataFrame) -> Check:
-    """The 48 tap channels over the run: none off-scale or stuck, no frames lost, no CRC errors."""
+def _taps_check(taps: pl.DataFrame) -> tuple[Check, list[int]]:
+    """The 48 tap channels over the run: none off-scale or stuck, no frames lost, no CRC errors. Also returns the
+    taps that read off-scale (a broken or unplugged sensor: plots leave them out)."""
     if taps.is_empty():
-        return Check("Taps", False, "no pressure frames during the run")
-    columns = [RAW_COLUMNS[c] for c in CONFIG.rig.tap_channels]
+        return Check("Taps", False, "no pressure frames during the run"), []
+    channels = tap_channels()
+    columns = [RAW_COLUMNS[c] for c in tap_index()]
     raw = taps.select(columns)
-    off_scale = [c for c in columns if int(raw[c].abs().max() or 0) >= ADC_FULL_SCALE]  # type: ignore[arg-type]
-    flat = [c for c in columns if float(raw[c].std() or 0.0) == 0.0 and c not in off_scale]  # type: ignore[arg-type]
+    off_scale = [i for i, c in enumerate(columns) if int(raw[c].abs().max() or 0) >= ADC_FULL_SCALE]  # type: ignore[arg-type]
+    flat = [i for i, c in enumerate(columns) if float(raw[c].std() or 0.0) == 0.0 and i not in off_scale]  # type: ignore[arg-type]
     lost = int((taps["frame"].cast(pl.Int64).diff().drop_nulls() - 1).sum())
     crc = int(taps["crc_errors"].max() - taps["crc_errors"].min())  # type: ignore[operator]
-    problems = ([f"off-scale: {', '.join(off_scale)}"] if off_scale else []) + \
-               ([f"stuck: {', '.join(flat)}"] if flat else []) + \
+
+    def names(taps: list[int]) -> str:
+        return ", ".join(f"{TAP_COLUMNS[i]} ({channels[i].board}{channels[i].adc} ch{channels[i].channel})" for i in taps)
+
+    problems = ([f"off-scale: {names(off_scale)}"] if off_scale else []) + \
+               ([f"stuck: {names(flat)}"] if flat else []) + \
                ([f"{lost} frames lost"] if lost else []) + ([f"{crc} CRC errors"] if crc else [])
-    return Check("Taps", not problems, "; ".join(problems) or f"{len(columns)} taps live, no frames lost")
+    return Check("Taps", not problems, "; ".join(problems) or f"{len(columns)} taps live, no frames lost"), off_scale
+
+
+def _zero_check(m: dict[str, Any]) -> Check:
+    """The run had a wind-off zero (else its tick pressures are empty), taken at most ZERO_MAX_AGE_MIN before it
+    (sensor offsets drift with temperature)."""
+    zero = m.get("tap_zero")
+    if not zero:
+        return Check("Tap zero", False, "not zeroed: no tick pressures (the raw frames are kept: zero in post)")
+    taken = datetime.fromisoformat(zero["time"]).astimezone()  # local time, as the recorder wrote it
+    age_min = (datetime.fromisoformat(str(m["start_time"])) - taken).total_seconds() / 60
+    return Check("Tap zero", age_min <= ZERO_MAX_AGE_MIN,
+                 f"taken {age_min:.0f} min before the run" + (f" (over {ZERO_MAX_AGE_MIN:g}: zero again between runs)"
+                                                              if age_min > ZERO_MAX_AGE_MIN else ""))
 
 
 def _pulse_check(tick: pl.DataFrame, pcb: pl.DataFrame, rig: RigParams) -> Check:

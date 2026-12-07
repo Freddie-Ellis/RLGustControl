@@ -1,6 +1,6 @@
 """The selection run backwards: score the tap layout confirmed against the CAD, instead of choosing one.
 
-    python -m src.ml.taps.confirmed_taps                              selections/Confirm Tap locations.xlsx
+    python -m src.ml.taps.confirmed_taps                              selections/Tap map.xlsx
     python -m src.ml.taps.confirmed_taps path/to/sheet.xlsx --compare selections/<run>/taps.parquet
 
 The confirm sheet (CONFIRM_SHEET) holds a selection run's taps after they were moved by hand to clear the build
@@ -11,13 +11,14 @@ skin (`TAP_PATCH`) at the nearest face in planform on its own skin, which gives 
 within MAX_INTERP_DISTANCE_M is not on the fixed wing (over a control surface or a gap) and is left out of the scoring.
 
 With every tap fixed, `select_taps` only scores the layout: the fraction of each load's variance left unexplained as
-the taps are added in the sheet's order, given the known deflections, on every run (training) and by k-fold
+the taps are added in the selection's order (the sheet's old order), given the known deflections, on every run (training) and by k-fold
 cross-validation (each fold refits the estimator on the other runs; the taps stay put). LOADS are the selection's
 TARGETS: lift, roll and pitch (--loads for others). The layout the sheet started from (`--compare`, default ORIGINAL_LAYOUT) is scored the same way.
 
 Saved in selections/<YYYYmmdd-HHMMSS>_<loads>_confirmed/:
-    taps.parquet, taps.csv     the confirmed layout in CFD axes, as a selection run saves it, plus x_cad_mm, y_mm,
-                               moved_mm (from the original tap of the same order), off_skin_mm and the sheet's notes
+    taps.parquet, taps.csv     the confirmed layout in CFD axes, as a selection run saves it (order = the number on
+                               the model), plus selection_order, x_cad_mm, y_mm, moved_mm (from its tap in the
+                               original selection), off_skin_mm and the sheet's notes
     tap_selection.png          layout on both skins and the unexplained curves, as cfd_taps draws them
     confirmed_vs_original.png  cross-validated error of every load after each group, confirmed against original
     summary.json               those errors and the taps left out
@@ -40,6 +41,7 @@ from torch import Tensor
 from src.config import CONFIG
 from src.data.cfd import CFD_DATA_DIR
 from src.data.xlsx import read_sheet
+from src.hw.tunnel.taps import TAP_MAP_FILE, TAP_MAP_SHEET
 from src.ml.atomic import atomic_write_text
 from src.ml.taps import actuator_observability
 from src.ml.taps.cfd_taps import (
@@ -60,8 +62,8 @@ from src.ml.taps.cfd_taps import (
 )
 from src.ml.taps.tap_selection import select_taps
 
-CONFIRM_FILE: Path = OUTPUT_DIR / "Confirm Tap locations.xlsx"
-CONFIRM_SHEET: str = "Confirm Tap locations"
+CONFIRM_FILE: Path = TAP_MAP_FILE  # the tap map: positions, numbering and sensor-board channels
+CONFIRM_SHEET: str = TAP_MAP_SHEET
 # The selection run the confirm sheet was made from
 ORIGINAL_LAYOUT: Path = OUTPUT_DIR / "20261125-155004_C_L+C_m+C_l_actuators" / "taps.parquet"
 # The layout in use (cfd_taps OUTPUT_DIR/taps.parquet). The tunnel model is built to the confirm sheet, so --adopt
@@ -74,7 +76,8 @@ SKIN_COLUMNS: tuple[str, ...] = ("x", "y", "z", "nx", "ny", "nz", "surface")
 # ---- The confirm sheet ----------------------------------------------------------------------------------------------
 
 def read_confirmed(path: Path = CONFIRM_FILE, sheet: str = CONFIRM_SHEET) -> pl.DataFrame:
-    """The confirm sheet's taps in layout order: order, x_cad_mm, y_mm, surface, group, x_move, y_move, notes."""
+    """The confirm sheet's taps in layout order: order (the number on the model), selection_order (the tap's number in
+    the selection the sheet started from), x_cad_mm, y_mm, surface, group, x_move, y_move, notes."""
     headers, rows = read_sheet(path, sheet)
 
     def at(name: str, occurrence: int = 0) -> int:
@@ -83,7 +86,7 @@ def read_confirmed(path: Path = CONFIRM_FILE, sheet: str = CONFIRM_SHEET) -> pl.
             raise ValueError(f"{sheet!r} has no column {name!r} (occurrence {occurrence}); its headers are {headers}")
         return found[occurrence]
 
-    columns = {"order": at("order"), "x_cad_mm": at("x(mm)"), "y_mm": at("y(mm)"), "surface": at("surface"),
+    columns = {"order": at("order"), "selection_order": at("old order"), "x_cad_mm": at("x(mm)"), "y_mm": at("y(mm)"), "surface": at("surface"),
                "group": at("group"), "x_move": at("Translation", 0), "y_move": at("Translation", 1),
                "notes": at("Notes")}
     taps = pl.DataFrame(
@@ -91,7 +94,7 @@ def read_confirmed(path: Path = CONFIRM_FILE, sheet: str = CONFIRM_SHEET) -> pl.
         schema=dict.fromkeys(columns, pl.String),
     )
     return taps.with_columns(
-        pl.col("order").cast(pl.Float64).cast(pl.Int64),
+        pl.col("order", "selection_order").cast(pl.Float64).cast(pl.Int64),
         pl.col("x_cad_mm", "y_mm").cast(pl.Float64),
         pl.col("surface").cast(pl.Float64).cast(pl.Int64),
         pl.col("x_move", "y_move", "notes").str.strip_chars(),
@@ -115,13 +118,14 @@ def on_skin(taps: pl.DataFrame, reference: pl.DataFrame) -> pl.DataFrame:
 
 
 def confirmed_layout(path: Path, reference: pl.DataFrame, original: pl.DataFrame) -> pl.DataFrame:
-    """The confirm sheet's taps in CFD axes, on the skin (`on_skin`), with how far each moved from the `original`
-    layout's tap of the same order."""
+    """The confirm sheet's taps in CFD axes, on the skin (`on_skin`), with how far each moved from its tap in the
+    `original` layout (the sheet's selection_order)."""
     taps = read_confirmed(path).with_columns(
         x=pl.col("x_cad_mm") / 1e3 - CONFIG.rig.cad_origin_ahead_of_cfd_m,
         y=pl.col("y_mm") / 1e3,
     )
-    taps = on_skin(taps, reference).join(original.select("order", x0="x", y0="y"), on="order", how="left")
+    taps = on_skin(taps, reference).join(original.select(selection_order="order", x0="x", y0="y"), on="selection_order",
+                                         how="left")
     return taps.with_columns(
         moved_mm=1e3 * ((pl.col("x") - pl.col("x0")) ** 2 + (pl.col("y") - pl.col("y0")) ** 2).sqrt()
     ).drop("x0", "y0")
@@ -228,15 +232,17 @@ def main(confirm_file: Path = CONFIRM_FILE, original_file: Path = ORIGINAL_LAYOU
         print(f"left out, not on the fixed wing (nearest skin face over {1e3 * MAX_INTERP_DISTANCE_M:.0f} mm away):")
         with pl.Config(tbl_rows=-1, tbl_width_chars=200):
             print(off.select("order", "group", "x_cad_mm", "y_mm", "surface", "off_skin_mm", "notes"))
-    kept = confirmed.filter(pl.col("off_skin_mm") <= 1e3 * MAX_INTERP_DISTANCE_M)
+    # scored in the selection's order, so the unexplained curves add taps as the selection chose them
+    kept = confirmed.filter(pl.col("off_skin_mm") <= 1e3 * MAX_INTERP_DISTANCE_M).sort("selection_order")
     print(f"{problem.runs.height} runs, {kept.height} of {confirmed.height} confirmed taps, loads {loads}, "
           f"known {problem.known_names}")
 
     scored = score_layout(problem, kept, data_dir)
     baseline = score_layout(problem, original.select(*SKIN_COLUMNS, "order", "group"), data_dir)
     taps = tap_table(scored.problem, scored.layout).drop("mirror").with_columns(
-        order=kept["order"],  # the sheet's numbering, so taps keep their names even with some left out
-        **{c: kept[c] for c in ("x_cad_mm", "y_mm", "moved_mm", "off_skin_mm", "x_move", "y_move", "notes")},
+        order=kept["order"],  # the number on the model, so taps keep their names even with some left out
+        **{c: kept[c] for c in ("selection_order", "x_cad_mm", "y_mm", "moved_mm", "off_skin_mm", "x_move", "y_move",
+                                "notes")},
     )
     with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=250, float_precision=3):
         print(taps.drop("x", "y", "z", "nx", "ny", "nz"))

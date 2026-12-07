@@ -10,13 +10,15 @@ stream (RAW_COLUMNS), and calibrated on the PC, where calibration is easy to cha
     V = n * ADC_VREF_V / (ADC_GAIN * 2^23)            the bridge voltage
     p = (V - V0) / S                                    V0 the channel's wind-off zero, S = tap_sensitivity_v_per_pa
 
-The 48 taps are the channels CONFIG.rig.tap_channels names, in layout order (tap_xx). V0 comes from a wind-off zero
+The 48 taps are the channels the tap map (TAP_MAP_FILE) gives them. Tap n (tap_nn, n = 1..48) is the tap with n written
+next to it on the model; arrays of taps hold tap n at index n - 1 (TAP_COLUMNS). V0 comes from a wind-off zero
 (TapZero, the Wind Tunnel tab's Zero taps), saved with the day so a restarted recorder keeps it.
 """
 
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +27,18 @@ import polars as pl
 from numpy.typing import NDArray
 
 from src.config import CONFIG, ROOT
+from src.data.xlsx import read_sheet
 from src.ml.atomic import atomic_write_text
 
-# The tap layout in use: the confirmed one the model is built to (src/ml/taps/confirmed_taps.py --adopt); tap_xx is
-# its tap of order xx. Its hash goes in each run's meta.json
+# The tap layout in use: the confirmed one the model is built to (src/ml/taps/confirmed_taps.py --adopt); tap_nn is
+# its tap of order nn. Its hash goes in each run's meta.json
 TAP_LAYOUT_FILE: Path = ROOT / "src" / "ml" / "taps" / "selections" / "taps.parquet"
+# The tap map, the master of the layout: every tap's position (the layout above is adopted from it) and where its
+# sensor is read: columns board (A, B), ADC (1-4 on the board), channel (0-7) and mapping ("provisional" until
+# checked by pressing the tap). Its order is the number written on the model (1..48): left wing odd, right wing even,
+# 2k on the right mirroring 2k - 1 on the left. Its "old order" is the tap's number in the CFD selection it came from.
+TAP_MAP_FILE: Path = TAP_LAYOUT_FILE.parent / "Tap map.xlsx"
+TAP_MAP_SHEET: str = "Confirm Tap locations"
 N_ADCS: int = 8
 ADC_CHANNELS: int = 8
 N_RAW: int = N_ADCS * ADC_CHANNELS
@@ -42,6 +51,7 @@ TAP_RATE_HZ: int = 500  # the firmware's 'P <hz>': the ADCs' data rate (250 or 5
 ZERO_S: float = 2.0  # how long a wind-off zero averages
 
 RAW_COLUMNS: list[str] = [f"adc{a}_ch{c}" for a in range(N_ADCS) for c in range(ADC_CHANNELS)]
+TAP_COLUMNS: list[str] = [f"tap_{n:02d}" for n in range(1, CONFIG.rig.n_taps + 1)]  # tap n at index n - 1
 HEADER_SCHEMA: dict[str, Any] = {"t": pl.Float64, "frame": pl.UInt32, "us": pl.UInt64, "adcs_ok": pl.UInt8,
                                  "crc_errors": pl.UInt32, "missed": pl.UInt32, "dropped": pl.UInt32}
 TAPS_SCHEMA: dict[str, Any] = {**HEADER_SCHEMA, **dict.fromkeys(RAW_COLUMNS, pl.Int32)}
@@ -59,12 +69,51 @@ def parse_frame(line: str, t: float) -> tuple[Any, ...] | None:
         return None
 
 
+@dataclass(frozen=True)
+class TapChannel:
+    board: str  # A or B
+    adc: int  # 1-4 on the board
+    channel: int  # 0-7
+    confirmed: bool  # the tap map's mapping column says it was checked
+
+    @property
+    def raw(self) -> int:
+        """Its column among the 64 raw channels (RAW_COLUMNS): 8 * (board B: 4, + adc - 1) + channel."""
+        return ADC_CHANNELS * ((4 if self.board == "B" else 0) + self.adc - 1) + self.channel
+
+    def __str__(self) -> str:
+        return f"{self.board}{self.adc} ch{self.channel}" + ("" if self.confirmed else " (provisional)")
+
+
+@cache
+def tap_channels(path: Path = TAP_MAP_FILE) -> tuple[TapChannel, ...]:
+    """Where each tap is read (tap n at index n - 1), from the tap map's board, ADC, channel and mapping columns."""
+    headers, rows = read_sheet(path, TAP_MAP_SHEET)
+    at = {name: headers.index(name) for name in ("order", "board", "ADC", "channel", "mapping")}
+    by_tap = {int(float(r[at["order"]])): r for r in rows if r[at["order"]] not in (None, "")}
+    numbers = range(1, CONFIG.rig.n_taps + 1)
+    if sorted(by_tap) != list(numbers):
+        raise ValueError(f"{path.name} must number its taps 1..{CONFIG.rig.n_taps}, as on the model")
+    out = tuple(TapChannel(board=str(r[at["board"]]).strip(), adc=int(float(r[at["ADC"]])),
+                           channel=int(float(r[at["channel"]])),
+                           confirmed=str(r[at["mapping"]] or "").strip().lower() == "confirmed")
+                for r in (by_tap[n] for n in numbers))
+    bad = [TAP_COLUMNS[i] for i, c in enumerate(out) if c.board not in "AB" or not 1 <= c.adc <= 4 or not 0 <= c.channel < ADC_CHANNELS]
+    if bad:
+        raise ValueError(f"{path.name}: board (A, B), ADC (1-4) or channel (0-7) out of range for {', '.join(bad)}")
+    on_channel: dict[int, list[int]] = {}
+    for i, c in enumerate(out):
+        on_channel.setdefault(c.raw, []).append(i)
+    shared = [f"{out[taps[0]].board}{out[taps[0]].adc} ch{out[taps[0]].channel}: "
+              + " and ".join(TAP_COLUMNS[i] for i in taps) for taps in on_channel.values() if len(taps) > 1]
+    if shared:
+        raise ValueError(f"{path.name}: two taps on one sensor channel ({'; '.join(shared)})")
+    return out
+
+
 def tap_index() -> NDArray[np.int64]:
-    """Column of each tap among the 64 raw channels (CONFIG.rig.tap_channels)."""
-    channels = np.asarray(CONFIG.rig.tap_channels, dtype=np.int64)
-    if len(channels) != CONFIG.rig.n_taps or channels.min() < 0 or channels.max() >= N_RAW:
-        raise ValueError(f"CONFIG.rig.tap_channels must name {CONFIG.rig.n_taps} channels in 0..{N_RAW - 1}")
-    return channels
+    """Column of each tap among the 64 raw channels, from the tap map."""
+    return np.array([c.raw for c in tap_channels()], dtype=np.int64)
 
 
 def raw_means(frame: pl.DataFrame | None) -> NDArray[np.float64] | None:
@@ -116,11 +165,6 @@ class TapCalibration:
     def working(self, raw: NDArray[np.float64]) -> NDArray[np.bool_]:
         """Which taps read on-scale (n_taps,): an off-scale channel is a broken or unplugged sensor. raw (N_RAW,)."""
         return np.abs(raw[self._taps]) < OFF_SCALE_FRACTION * ADC_FULL_SCALE
-
-    def channel_name(self, tap: int) -> str:
-        """Where tap `tap` is read, e.g. 'A2 ch3' (board, ADC on it, channel)."""
-        adc, channel = divmod(int(self._taps[tap]), ADC_CHANNELS)
-        return f"{'A' if adc < 4 else 'B'}{adc % 4 + 1} ch{channel}"
 
     def pascals(self, raw: NDArray[np.float64]) -> NDArray[np.float64]:
         """The taps in layout order [Pa]; raw (..., N_RAW) -> (..., n_taps). Without a zero the sensor offsets

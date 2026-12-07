@@ -4,7 +4,7 @@ package is needed.
 Values are what Excel last saved: a formula reads as its result. Used for the team's workbooks (the tap confirm sheet,
 the tunnel day plan's Run matrix, the DAQ channel sheet).
 
-`write_cells` changes only the cells it is given, as text, keeping each cell's style; every other part of the workbook
+`write_cells` changes only the cells it is given (text as text, numbers as numbers), keeping each cell's style; every other part of the workbook
 is copied byte for byte. It never overwrites a formula, and asks Excel to recalculate on open.
 """
 
@@ -13,6 +13,7 @@ import os
 import re
 import xml.etree.ElementTree as ElementTree
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 
 import polars as pl
@@ -140,8 +141,16 @@ def _add_row(xml: str, row: int) -> str:
     return xml
 
 
-def write_cells(path: Path, sheet: str, cells: dict[str, str], new_rows: bool = False) -> list[str]:
-    """Set each cell ("H5" -> text) of `sheet`, keeping its style. Returns the refs skipped: formula cells (never
+def _cell_xml(ref: str, style: str, value: str | float) -> str:
+    """A cell holding `value`: a number as a number (so Excel sorts and sums it), text as an inline string."""
+    if isinstance(value, str):
+        return (f'<c r="{ref}"{style} t="inlineStr"><is><t xml:space="preserve">'
+                f'{html.escape(value, quote=False)}</t></is></c>')
+    return f'<c r="{ref}"{style}><v>{value!r}</v></c>'
+
+
+def write_cells(path: Path, sheet: str, cells: Mapping[str, str | float], new_rows: bool = False) -> list[str]:
+    """Set each cell ("H5" -> text or number) of `sheet`, keeping its style. Returns the refs skipped: formula cells (never
     overwritten) and cells in rows that do not exist. With `new_rows`, a missing row is added instead, and a cell that
     did not exist takes the style of the cell above it (so a row appended to a list looks like the list). Writes a
     temporary copy, then replaces the file: fails if the workbook is open in Excel."""
@@ -155,15 +164,13 @@ def write_cells(path: Path, sheet: str, cells: dict[str, str], new_rows: bool = 
         letters = re.match(r"[A-Z]+", ref)
         assert letters is not None, ref
         row = ref[letters.end():]
-        value = html.escape(text, quote=False)
         existing = re.search(rf'<c r="{ref}"(?P<attrs>[^>]*?)(?:/>|>(?P<body>.*?)</c>)', xml, flags=re.S)
         if existing is not None:
             if "<f" in (existing.group("body") or ""):
                 skipped.append(ref)
                 continue
             style = re.search(r'\ss="(\d+)"', existing.group("attrs"))
-            new = (f'<c r="{ref}"{f' s="{style.group(1)}"' if style else ""} t="inlineStr">'
-                   f'<is><t xml:space="preserve">{value}</t></is></c>')
+            new = _cell_xml(ref, f' s="{style.group(1)}"' if style else "", text)
             xml = xml[:existing.start()] + new + xml[existing.end():]
             continue
         row_match = re.search(rf'<row r="{row}"[^>]*?(?:/>|>(?P<body>.*?)</row>)', xml, flags=re.S)
@@ -176,7 +183,7 @@ def write_cells(path: Path, sheet: str, cells: dict[str, str], new_rows: bool = 
             assert row_match is not None, ref
         above = re.search(rf'<c r="{letters.group(0)}{int(row) - 1}"[^>]*?\ss="(\d+)"', xml)
         style = f' s="{above.group(1)}"' if new_rows and above else ""
-        new = f'<c r="{ref}"{style} t="inlineStr"><is><t xml:space="preserve">{value}</t></is></c>'
+        new = _cell_xml(ref, style, text)
         if row_match.group("body") is None:  # an empty <row .../>
             opened = row_match.group(0)[:-2] + ">"
             xml = xml[:row_match.start()] + opened + new + "</row>" + xml[row_match.end():]

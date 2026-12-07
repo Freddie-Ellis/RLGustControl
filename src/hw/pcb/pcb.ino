@@ -46,7 +46,7 @@
  *   missed      conversions the loop was too busy to read; dropped: frames read but not sent (USB buffer full)
  *   n<8a+c>     raw 24-bit two's complement code of ADC a (0-3 board A ADC 1-4, 4-7 board B ADC 1-4), channel c.
  *               All 64 channels are sent (6 of 8 per ADC carry a sensor): the PC picks the 48 taps
- *               (CONFIG.rig.tap_channels) and calibrates: V = n * 1.25 / (32 * 2^23).
+ *               (the tap map, src/ml/taps/selections/Tap map.xlsx) and calibrates: V = n * 1.25 / (32 * 2^23).
  */
 
 #include <Arduino.h>

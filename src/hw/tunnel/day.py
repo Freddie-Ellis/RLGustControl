@@ -8,7 +8,7 @@
         daq/part-00000.parquet      load cell (and q, temperature when plugged in), at the DAQ rate
         pcb/part-00000.parquet      the PCB's status lines: the servo pulses it output, watchdog, every 20 ms
         taps/part-00000.parquet     the PCB's pressure frames, 500 Hz: raw codes of all 64 ADC channels (taps.py
-                                    calibrates them; CONFIG.rig.tap_channels picks the 48 taps)
+                                    calibrates them; the tap map, Tap map.xlsx, picks the 48 taps)
         stand/part-00000.parquet    the alpha stand's status lines
         tick/part-00000.parquet     100 Hz: commands, run state and per-tick averages of everything (taps in Pa)
     data/<run>/                     one folder per recorded run (A1, B13, B13_r2 for a retake)

@@ -15,13 +15,9 @@ class RigParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     n_taps: int = 48
-    # Where each tap's sensor is read: tap i (layout order, tap_xx) -> PCB ADC channel 8 * adc + channel (adc 0-3 =
-    # sensor board A ADC 1-4, 4-7 = board B ADC 1-4; firmware src/hw/pcb). Channels 1-6 of each ADC carry a sensor:
-    # on 6 Dec 2026 they read the few-mV offsets of a bridge, while channels 0 and 7 read -5 to -17 mV or off-scale
-    # (nothing attached; the guide: 6 of 8 channels used). TODO: the real tap -> channel table from the sensor-board
-    # schematic and the tubing (press each tap, see which channel moves: the Wind Tunnel tab's channel grid). Until
-    # then tap i is just the i-th wired channel, so the live contour is scrambled.
-    tap_channels: tuple[int, ...] = tuple(8 * (i // 6) + 1 + i % 6 for i in range(48))
+    # Where each tap's sensor is read (board, ADC, channel) is in the tap map, src/ml/taps/selections/Tap map.xlsx
+    # (src/hw/tunnel/taps.py tap_channels). Channels 1-6 of each ADC carry a sensor: on 6 Dec 2026 they read the
+    # few-mV offsets of a bridge, while channels 0 and 7 read -5 to -17 mV or off-scale (nothing attached).
     # GZP160-010S sensitivity: about 25 mV over its 10 kPa at the board's 2.5 V excitation (board guide, from the
     # datasheet's 50 mV at 5 V). TODO: calibrate each sensor, and its sign (p = (V - V0) / S).
     tap_sensitivity_v_per_pa: float = 0.025 / 10_000

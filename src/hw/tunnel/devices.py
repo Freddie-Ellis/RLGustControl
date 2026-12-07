@@ -29,7 +29,7 @@ import torch
 
 from src.config import CONFIG
 from src.hw.mock import MockTunnelIO, MockTunnelParams
-from src.hw.tunnel.taps import RAW_COLUMNS, TAP_RATE_HZ, TAPS_SCHEMA, parse_frame, raw_from_pascals
+from src.hw.tunnel.taps import RAW_COLUMNS, TAP_COLUMNS, TAP_RATE_HZ, TAPS_SCHEMA, parse_frame, raw_from_pascals
 
 type Clock = Callable[[], float]
 
@@ -49,7 +49,6 @@ MOCK_POLL_GAP_S: float = 0.004  # drains closer than this after a simulation sha
 MOCK_RATE_HZ: float = 500.0  # mock PCB and DAQ rate: the mock simulates each sample in Python, 1 kHz costs a third of a tick
 
 LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]
-TAP_COLUMNS: list[str] = [f"tap_{i:02d}" for i in range(CONFIG.rig.n_taps)]  # tick rows: tap pressures [Pa]
 STAND_SCHEMA: dict[str, Any] = {"t": pl.Float64, "ms": pl.UInt32, "count": pl.Int32, "aoa_deg": pl.Float32,
                                 "target_deg": pl.Float32, "state": pl.String, "homed": pl.Boolean}
 

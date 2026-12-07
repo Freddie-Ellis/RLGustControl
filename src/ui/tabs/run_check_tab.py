@@ -33,6 +33,7 @@ from qtpy.QtWidgets import (
 from src.config import CONFIG
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.taps import TAP_COLUMNS
 from src.ui.plotting import series_pen
 
 GOOD, BAD, NA = "#4caf50", "#e57373", "#9e9e9e"
@@ -224,7 +225,8 @@ class RunCheckTab(QWidget):
             _note(loads, "no load cell data (DAQ off)")
 
         frame = result.streams.get("tick")  # the taps in Pa, per tick (the taps stream holds the raw 500 Hz frames)
-        tap_columns = [c for c in frame.columns if c.startswith("tap_")] if frame is not None else []
+        dead = {TAP_COLUMNS[i] for i in result.dead_taps}  # off-scale sensors would set the scale: left out
+        tap_columns = [c for c in frame.columns if c.startswith("tap_") and c not in dead] if frame is not None else []
         values = frame.select(tap_columns).cast(pl.Float64).to_numpy() if frame is not None and tap_columns else None
         if frame is not None and values is not None and np.isfinite(values).any():
             t = (frame["t"] - t0).to_numpy()
@@ -232,7 +234,8 @@ class RunCheckTab(QWidget):
                 taps.plot(t, values[:, k], pen=pg.mkPen((150, 150, 150, 60)), connect="finite")
             counts = np.isfinite(values).sum(axis=1)
             mean = np.where(counts > 0, np.nansum(values, axis=1) / np.maximum(counts, 1), np.nan)
-            taps.plot(t, mean, pen=series_pen(4, 2), name="mean", connect="finite")
+            taps.plot(t, mean, pen=series_pen(4, 2), name="mean" + (f" ({len(dead)} off-scale left out)" if dead else ""),
+                      connect="finite")
         else:
             _note(taps, "no tap pressures (PCB off, or the taps were not zeroed)")
 

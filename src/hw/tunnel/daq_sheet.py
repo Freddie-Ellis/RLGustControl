@@ -5,8 +5,8 @@
 The facts live here, one entry per channel (its "Saved as" name) and column, so the sheet keeps up as the hardware is
 brought up: add or change an entry, run this again. Only measured or documented values go in; anything still open
 stays a TODO, which the sheet highlights. Sources: the Kestrel Master Board Guide (Daniel, 3 Dec 2026), the PCB
-firmware (src/hw/pcb/pcb.ino), the confirmed tap layout (src/ml/taps/selections/Confirm Tap
-locations.xlsx), the alpha stand firmware (src/hw/linactuator) and the recorder (src/hw/tunnel).
+firmware (src/hw/pcb/pcb.ino), the tap map (src/ml/taps/selections/Tap map.xlsx: positions and
+sensor-board channels), the alpha stand firmware (src/hw/linactuator) and the recorder (src/hw/tunnel).
 Only the cells named here change; the sheet's layout, styles and formulas are kept.
 """
 
@@ -16,6 +16,7 @@ from pathlib import Path
 from src.config import CONFIG
 from src.data.xlsx import find_rows, write_cells
 from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.taps import TAP_COLUMNS, tap_channels
 from src.ml.taps.confirmed_taps import CONFIRM_FILE, read_confirmed
 
 SHEET_NAME: str = "DAQ channels.xlsx"
@@ -87,15 +88,15 @@ SKIN = {0: "upper", 1: "lower"}  # cfd_taps UPPER, LOWER
 
 
 def tap_positions() -> dict[str, dict[str, str]]:
-    """Each tap's place on the model, from the confirm sheet (the tunnel layout): tap i is the sheet's order i."""
+    """Each tap's place on the model, from the tap map (the tunnel layout): tap n is the one numbered n on the model."""
     taps = read_confirmed(CONFIRM_FILE)
     return {
         f"tap_{t['order']:02d}": {
             "description": f"Tap {t['order']}: {t['group']}, {'right' if t['y_mm'] > 0 else 'left'} {SKIN[t['surface']]}",
             "frame": f"x {t['x_cad_mm']:.1f}, y {t['y_mm']:.1f} mm (CAD frame, +y right; CFD x = CAD x - "
                      f"{1e3 * CONFIG.rig.cad_origin_ahead_of_cfd_m:.1f} mm), on the {SKIN[t['surface']]} skin",
-            "notes": f"Confirmed layout ({CONFIRM_FILE.name}, order {t['order']}). TODO: confirm DAQ channel i = "
-                     "layout tap i (src/cfd/wing_view.py)",
+            "notes": f"Numbered {t['order']} on the model ({CONFIRM_FILE.name}; {t['selection_order']} in the CFD "
+                     "selection)",
         } for t in taps.iter_rows(named=True)
     }
 
@@ -105,23 +106,24 @@ TAP_POSITIONS = tap_positions()
 OFF_SCALE_CHANNELS: frozenset[int] = frozenset({8 * 5 + 5, 8 * 7 + 2})
 
 
-def adc_channel(channel: int) -> str:
-    adc, c = divmod(channel, 8)
-    board = f"board {'A' if adc < 4 else 'B'} ADC {adc % 4 + 1}"
-    return (f"ADC {adc} ({board}) channel {c} = taps adc{adc}_ch{c}"
-            + (". OFF-SCALE on 6 Dec 2026 (-39 mV, wind off): sensor broken or unplugged" if channel in
+def adc_channel(tap: int) -> str:
+    where = tap_channels()[tap]
+    adc, c = divmod(where.raw, 8)
+    return (f"Board {where.board} ADC {where.adc} channel {c} = taps adc{adc}_ch{c}"
+            + (". OFF-SCALE on 6 Dec 2026 (-39 mV, wind off): sensor broken or unplugged" if where.raw in
                OFF_SCALE_CHANNELS else "")
-            + ". TODO: provisional (tap i = the i-th wired channel) until the tap-to-channel table")
+            + ("" if where.confirmed else ". TODO: provisional in the tap map (Tap map.xlsx) until checked by "
+                                          "pressing the tap"))
 
 
 TAPS = {
-    f"tap_{i:02d}": {
-        **TAP_POSITIONS.get(f"tap_{i:02d}", {}),
+    TAP_COLUMNS[i]: {
+        **TAP_POSITIONS.get(TAP_COLUMNS[i], {}),
         "physical source": "GZP160 pressure sensor on a Kestrel sensor board (board A or B, 24 each)",
         "make / model": "GZP160-010S, 10 kPa piezoresistive bridge, 2.5 V excitation (LP5907)",
         "signal type": "Bridge voltage, about 25 mV full scale; read differentially by a 24-bit ADC",
         "device": "TI ADS131M08 (8 per system, shared 8.192 MHz clock and SYNC) -> " + PCB,
-        "channel": adc_channel(CONFIG.rig.tap_channels[i]),
+        "channel": adc_channel(i),
         "sample rate": "500 (every ADC conversion, firmware 'P 500'; OSR 8192)",
         "saved at": "every conversion, raw (taps/*.parquet, adc<a>_ch<c>, all 64 channels); per-tick mean in Pa "
                     "(tick tap_xx, 100 Hz, once the taps are zeroed)",

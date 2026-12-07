@@ -6,7 +6,7 @@
 # (Python 3.14 with torch, polars, pydantic, numpy and matplotlib):
 #     sbatch hpc/confirmed_taps.slurm
 #     sbatch --export=ALL,VENV=/path/to/venv hpc/confirmed_taps.slurm
-#     sbatch hpc/confirmed_taps.slurm "src/ml/taps/selections/Confirm Tap locations.xlsx"   another confirm sheet
+#     sbatch hpc/confirmed_taps.slurm "src/ml/taps/selections/Tap map.xlsx"   another confirm sheet
 # Settings, as environment variables (sbatch --export=ALL,NAME=value ...):
 #     BATCHES   glob of the batch folders in the runs dir to use (default batch3_*: the runs the selections used)
 #     DATA_DIR  where the extracted data goes (default on scratch, ~6 MB per run); runs already there are skipped
@@ -38,7 +38,7 @@ if ! python -c 'import sys; sys.exit(sys.version_info < (3, 14))'; then
     exit 1
 fi
 
-confirm_file="${1:-src/ml/taps/selections/Confirm Tap locations.xlsx}"
+confirm_file="${1:-src/ml/taps/selections/Tap map.xlsx}"
 batches="${BATCHES:-batch3_*}"
 data_dir="${DATA_DIR:-/iridisfs/scratch/${USER}/RLGustControl/cfd_data}"
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"

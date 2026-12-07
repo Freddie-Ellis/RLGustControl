@@ -68,9 +68,13 @@ class RigParams(BaseModel):
     # (src/cfd/solve_report.py): forces over q S, pitch over q S c, roll and yaw over q S b. The dynamic pressure q
     # and the angle of attack change as the tunnel runs, so they are not constants here: the wind tunnel gives them
     # with every read (src/hw/io.py, SensorBlock).
-    area: float = 0.12  # TODO: the CFD's is 0.1689 (cad/uav/geometry.toml). Reference area [m^2]
-    mac: float = 0.35  # TODO: the CFD's is 0.3274 (cad/uav/geometry.toml). Mean aerodynamic chord [m]
-    span: float = 0.65  # wing span b [m], for the rolling and yawing moments (cad/uav/geometry.toml)
+    # The CFD's own (cad/uav/geometry.toml [reference]), so tunnel and CFD coefficients compare directly (7 Dec 2026)
+    area: float = 0.168899  # reference area S [m^2]
+    mac: float = 0.32735  # mean aerodynamic chord c [m], for the pitching moment
+    span: float = 0.65  # wing span b [m], for the rolling and yawing moments
+    # The moment reference point in the CFD frame (x aft from the CFD origin, y right, z up) [m]: the aerodynamic
+    # centre on the wing's mid-plane. The load cell's moments are moved here (src/hw/tunnel/loadcell.py)
+    moment_ref_m: tuple[float, float, float] = (0.23532, 0.0, -0.01233)
 
     @model_validator(mode="before")
     @classmethod
@@ -83,14 +87,14 @@ class RigParams(BaseModel):
     # MG90S-class servos on the Kestrel master board (firmware src/hw/pcb), per surface in surface order:
     # pulse width = neutral_us + us_per_deg * deflection. A negative us_per_deg turns a servo mounted the other way
     # round. Nominal (servo spec sheet): 1500 us centre, 500 / 2500 us = -+90 deg; on the bench 1000-2000 us gave only
-    # about 90 deg (6 Dec 2026), as the spec says. TODO: trim each neutral and measure each scale on the model, through
-    # its linkage.
+    # about 90 deg (6 Dec 2026), as the spec says. Neutral: every surface set up on the model so 1500 us is flush
+    # (7 Dec 2026). TODO: measure each scale on the model, through its linkage.
     servo_neutral_us: tuple[int, ...] = (1500,) * 12
     # Surface 8: -750 us over its measured 80 deg (surface degrees, through the linkage). Surfaces 9 and 11 (+750 us,
     # left servos mirrored) and 10 (-750 us) over TODO: their angles (80 deg assumed, as surface 8).
     servo_us_per_deg: tuple[float, ...] = (*(1000 / 90,) * 8, -750 / 80, 750 / 80, -750 / 80, 750 / 80)
-    # Header (1 = S1 ... 12 = S12) each surface's servo is plugged into. Checked on the model 6 Dec 2026: surface 2
-    # le_flap_r on S3, 7 ibte_flap_l on S8, 8 upr_splitter_flap_r on S9. TODO: confirm the other nine.
+    # Header (1 = S1 ... 12 = S12) each surface's servo is plugged into: surface k on S(k+1). All twelve checked on
+    # the model (2, 7, 8 on 6 Dec 2026, the rest by 7 Dec 2026).
     servo_headers: tuple[int, ...] = tuple(range(1, 13))
     # The firmware's hard limits (spec sheet range): no command outside them reaches a servo. TODO: per-surface limits
     # short of each wall once each surface is swept on the model.

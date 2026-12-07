@@ -15,13 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import polars as pl
 from numpy.typing import NDArray
 
 from src.cfd.deflect import load_body
 from src.cfd.geometry import GeometryConfig
 from src.config import CONFIG, ROOT
-from src.hw.tunnel.taps import TAP_LAYOUT_FILE
+from src.hw.tunnel.taps import TapMap
 
 WING_GEOMETRY: Path = ROOT / "cad" / "uav" / "geometry.toml"
 GRID_STEP_M: float = 0.003
@@ -96,10 +95,8 @@ def _footprint(triangles: NDArray[np.float64], xs: NDArray[np.float64], ys: NDAr
     return mask
 
 
-def build(layout: Path = TAP_LAYOUT_FILE, geometry_file: Path = WING_GEOMETRY) -> TapField:
-    taps = pl.read_parquet(layout).sort("order")
-    if taps.height != CONFIG.rig.n_taps:
-        raise ValueError(f"{layout} has {taps.height} taps, the rig {CONFIG.rig.n_taps}")
+def build(tap_map: TapMap, geometry_file: Path = WING_GEOMETRY) -> TapField:
+    """The contour for the taps where `tap_map` puts them (the day's: taps.py day_tap_map)."""
     geometry = GeometryConfig.from_toml(geometry_file)
     bodies = {body.name: load_body(geometry, body).numpy() * geometry.scale_to_m for body in geometry.bodies}
     every = np.concatenate(list(bodies.values()))
@@ -111,10 +108,10 @@ def build(layout: Path = TAP_LAYOUT_FILE, geometry_file: Path = WING_GEOMETRY) -
     gy, gx = np.meshgrid(ys, xs, indexing="ij")
     centres = np.column_stack([gx.ravel(), gy.ravel()])
     filled = np.flatnonzero(planform.ravel() & (np.abs(centres[:, 1]) >= CONFIG.rig.fuselage_half_width_m))
-    x_all, y_all = taps["x"].to_numpy().astype(np.float64), taps["y"].to_numpy().astype(np.float64)
+    x_all, y_all = tap_map.x, tap_map.y
     skins = []
     for surface, name in SKINS.items():
-        index = np.flatnonzero(taps["surface"].to_numpy() == surface)
+        index = np.flatnonzero(tap_map.surface == surface)
         points = np.column_stack([x_all[index], y_all[index]])
         distance = np.linalg.norm(centres[filled, None, :] - points[None, :, :], axis=2)
         reached = (distance <= REACH_M).any(axis=1)

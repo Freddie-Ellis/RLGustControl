@@ -1,12 +1,14 @@
 """Wind tunnel test: run the open-loop recorder (src/hw/tunnel/recorder.py) and see everything live.
 
-Top: the devices (mock, or a serial port) and Start / Stop recording. Recording runs all day; runs are played on top.
+Top: the day folder, the devices (mock, or a serial port) and Start / Stop recording. Recording runs all day; runs are
+played on top. The day folder starts empty and must be chosen (Browse...) before recording: never the real day by
+default, so a test is not recorded into it by accident.
 Left: the day's Run matrix with what has been recorded, the run's on-the-day inputs, the run controls (Start run,
 Pause, Resume, Next, Abort, NEUTRAL, which Esc also triggers, HOME) and the stand's manual controls; then the state of the
 run and of every device.
-Right: the last 30 s live: alpha (measured, target, and the steady windows shaded), the surface commands, two loads,
-and the mean tap pressure (with its rolling mean) and q, against session time; beside them the live pressures
-(tap_view.py: a contour of each skin on the planform, and Zero taps). Bottom: the recorder's messages and the stand's
+Right: the last 30 s live: alpha (measured, target, and the steady windows shaded), the surface commands, the forces
+(with lift and drag) and moments on axes of their own, and the mean tap pressure (with its rolling mean) and q, against
+session time; beside them the live pressures (tap_view.py: a contour of each skin on the planform, and Zero taps). Bottom: the recorder's messages and the stand's
 own output.
 
 Only display and launching here: the recorder holds the logic.
@@ -24,11 +26,13 @@ from qtpy.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -45,8 +49,10 @@ from qtpy.QtWidgets import (
 from src.config import CONFIG
 from src.data.tunnel import meta
 from src.hw.tunnel import schedule
-from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.devices import MOCK, OFF, serial_ports
+from src.hw.tunnel.day import DAYS_DIR, DayPaths
+from src.hw.tunnel.devices import MOCK, NI, OFF, serial_ports
+from src.hw.tunnel.loadcell import tare_from_run
+from src.hw.tunnel.taps import day_tap_map
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
 from src.ui.plotting import series_pen
@@ -66,14 +72,17 @@ def _dot(colour: str, text: str) -> str:
 class TunnelTab(QWidget):
     def __init__(self) -> None:
         super().__init__()
-        self.paths = DayPaths()
+        self.paths: DayPaths | None = None  # chosen by hand: no default, so tests never land in the real day
         self.recorder: Recorder | None = None
         self._shown_messages: list[str] = []
         self._last_run = ""  # the run shown at the last poll, to notice one ending
 
         # --- top: devices and recording ---
-        self.day = QLineEdit(str(self.paths.root))
+        self.day = QLineEdit()
+        self.day.setPlaceholderText("choose the day folder (Browse...): a test folder when testing")
         self.day.editingFinished.connect(self._day_changed)
+        self.browse = QPushButton("Browse...")
+        self.browse.clicked.connect(self._browse_day)
         self.stand_port = QComboBox()
         self.pcb_port = QComboBox()
         self.daq_port = QComboBox()
@@ -89,6 +98,8 @@ class TunnelTab(QWidget):
                               ("DAQ", self.daq_port)):
             top.addWidget(QLabel(label))
             top.addWidget(widget, stretch=3 if widget is self.day else 1)
+            if widget is self.day:
+                top.addWidget(self.browse)
         top.addWidget(refresh_ports)
         top.addWidget(self.record_btn)
         top.addWidget(self.session_label, stretch=2)
@@ -113,11 +124,16 @@ class TunnelTab(QWidget):
 
         self.temp = QDoubleSpinBox(minimum=-10, maximum=50, decimals=1, value=20.0, suffix=" °C")
         self.p_atm = QDoubleSpinBox(minimum=80000, maximum=110000, decimals=0, value=101325, suffix=" Pa")
+        self.q_pa = QDoubleSpinBox(minimum=0, maximum=2000, decimals=0, value=0, suffix=" Pa")
+        self.q_pa.setSpecialValueText("from the DAQ (or none)")  # 0: no typed q
+        self.q_pa.setToolTip("The tunnel's q read off its gauge, for the coefficients when no q signal is wired into "
+                             "the DAQ. Leave at 'from the DAQ' for wind-off runs (no coefficients)")
         self.notes = QLineEdit()
         self.notes.setPlaceholderText("anything odd: goes into the run's meta.json")
         inputs = QFormLayout()
         inputs.addRow("Air temperature", self.temp)
         inputs.addRow("Atmospheric pressure", self.p_atm)
+        inputs.addRow("Tunnel q (gauge)", self.q_pa)
         inputs.addRow("Notes", self.notes)
 
         self.start_btn = QPushButton("Start run")
@@ -158,6 +174,17 @@ class TunnelTab(QWidget):
         pcb_reset.setToolTip("Reset the ESP32 (servos go to neutral) and reconnect: use if the PCB goes silent")
         pcb_reset.clicked.connect(lambda: self._call(lambda r: r.reset_pcb()))
         stand_row.addWidget(pcb_reset)
+        tare = QPushButton("Load cell tare from a run...")
+        tare.setToolTip("After a wind-off tare run: its steady points (volts against alpha) become the load cell's tare "
+                        "from now on (kept with the day; every run's meta records the one it used)")
+        tare.clicked.connect(self._tare_from_run)
+        reload_daq = QPushButton("Reload daq.json")
+        reload_daq.setToolTip("Re-read the day's DAQ and load cell setup after editing it (calibration, axes, centre, "
+                              "alpha offset). The inputs and rate need a restart of recording")
+        reload_daq.clicked.connect(lambda: self._call(lambda r: r.reload_loadcell()))
+        loadcell_row = QHBoxLayout()
+        loadcell_row.addWidget(tare)
+        loadcell_row.addWidget(reload_daq)
 
         self.state_label = QLabel("—")
         self.state_label.setWordWrap(True)
@@ -171,6 +198,7 @@ class TunnelTab(QWidget):
         run_layout.addLayout(inputs)
         run_layout.addLayout(controls)
         run_layout.addLayout(stand_row)
+        run_layout.addLayout(loadcell_row)
         run_layout.addWidget(self.state_label)
         run_layout.addWidget(self.devices_label)
 
@@ -184,15 +212,21 @@ class TunnelTab(QWidget):
         self.plots = pg.GraphicsLayoutWidget()
         self.p_alpha = self._plot(0, "alpha [deg]")
         self.p_cmd = self._plot(1, "surface cmd [deg]")
-        self.p_load = self._plot(2, "load cell")
-        self.p_taps = self._plot(3, "taps mean, q [Pa]")
+        self.p_force = self._plot(2, "forces [N]")  # forces and moments apart: each axis scales to its own
+        self.p_moment = self._plot(3, "moments [N m]")
+        self.p_taps = self._plot(4, "taps mean, q [Pa]")
         self.steady_curve = self.p_alpha.plot(pen=None, fillLevel=0, brush=STEADY_BRUSH)
         self.alpha_curve = self.p_alpha.plot(pen=series_pen(0, 2), name="measured")
         self.alpha_target_curve = self.p_alpha.plot(pen=series_pen(0, 1, dashed=True), name="target")
         names = CONFIG.rig.surface_names
         self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k]) for k in range(CONFIG.rig.n_surfaces)]
-        self.fz_curve = self.p_load.plot(pen=series_pen(1, 2), name="Fz [N]")
-        self.my_curve = self.p_load.plot(pen=series_pen(3, 2), name="My [N m]")
+        # model axes about the moment reference point; lift and drag across and along the freestream (dashed)
+        self.load_curves = {
+            **{c: self.p_force.plot(pen=series_pen(k), name=c) for k, c in enumerate(("fx", "fy", "fz"))},
+            "lift": self.p_force.plot(pen=series_pen(6, 2, dashed=True), name="lift"),
+            "drag": self.p_force.plot(pen=series_pen(8, 2, dashed=True), name="drag"),
+            **{c: self.p_moment.plot(pen=series_pen(k), name=c) for k, c in enumerate(("mx", "my", "mz"))},
+        }
         self.taps_curve = self.p_taps.plot(pen=pg.mkPen((120, 170, 230, 90)), name="mean tap")
         self.taps_rolling_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap, 0.5 s rolling")
         self.q_curve = self.p_taps.plot(pen=series_pen(7, 2), name="q")
@@ -253,18 +287,67 @@ class TunnelTab(QWidget):
         for box in (self.stand_port, self.pcb_port, self.daq_port):
             current = box.currentText()
             box.clear()
-            box.addItems([OFF, MOCK, *ports])
-            box.setCurrentText(current if current in (MOCK, *ports) else OFF)
+            choices = [OFF, MOCK, NI] if box is self.daq_port else [OFF, MOCK, *ports]  # the DAQ is NI's, not serial
+            box.addItems(choices)
+            box.setCurrentText(current if current in choices else OFF)
+
+    def _tare_from_run(self) -> None:
+        """Pick a recorded wind-off run; its steady points become the load cell tare (and the recorder reloads it)."""
+        if self.paths is None:
+            QMessageBox.information(self, "No day folder", "Choose the day folder first (Browse...).")
+            return
+        runs = sorted(self.paths.recorded_runs(), reverse=True,
+                      key=lambda r: (self.paths.run_dir(r) / "meta.json").stat().st_mtime)  # type: ignore[union-attr]
+        if not runs:
+            QMessageBox.information(self, "No runs", "No recorded runs in this day folder yet.")
+            return
+        run, ok = QInputDialog.getItem(self, "Load cell tare", "Wind-off run to tare from (newest first):", runs, 0,
+                                       False)
+        if not ok:
+            return
+        try:
+            tare = tare_from_run(self.paths, run)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "No tare", str(error))
+            return
+        self.messages.appendPlainText(f"load cell tare from {run}: {len(tare.alpha_deg)} alphas "
+                                      f"({min(tare.alpha_deg):g} to {max(tare.alpha_deg):g} deg)")
+        if self.recorder is not None:
+            self.recorder.reload_loadcell()
+
+    def _browse_day(self) -> None:
+        start = self.paths.root if self.paths is not None else DAYS_DIR
+        folder = QFileDialog.getExistingDirectory(self, "Day folder to record into", str(start))
+        if folder:
+            self.day.setText(folder)
+            self._day_changed()
 
     def _day_changed(self) -> None:
         if self.recorder is not None:
+            assert self.paths is not None
             self.day.setText(str(self.paths.root))  # the day is fixed while recording
             return
-        self.paths = DayPaths(Path(self.day.text()))
+        text = self.day.text().strip()
+        self.paths = DayPaths(Path(text)) if text else None
         self._load_plan()
+        self._load_tap_map()
+
+    def _load_tap_map(self) -> None:
+        """The live contour's taps: the day workbook's Tap map tab (what the recorder reads too)."""
+        if self.paths is None:
+            self.tap_view.set_map(None, "choose the day folder")
+            return
+        try:
+            self.tap_view.set_map(day_tap_map(self.paths))
+        except (OSError, ValueError, KeyError) as error:
+            self.tap_view.set_map(None, str(error))
 
     def _toggle_recording(self) -> None:
         if self.recorder is None:
+            if self.paths is None:
+                QMessageBox.information(self, "No day folder", "Choose the day folder to record into first "
+                                        "(Browse...): a test folder when testing, the day's folder on the day.")
+                return
             recorder = Recorder(self.paths, self.stand_port.currentText(), self.pcb_port.currentText(),
                                 self.daq_port.currentText())
             try:
@@ -306,6 +389,8 @@ class TunnelTab(QWidget):
 
     def _load_plan(self) -> None:
         self.table.setRowCount(0)
+        if self.paths is None:
+            return
         try:
             matrix = load_run_matrix(self.paths.plan_file)
         except (OSError, ValueError) as error:
@@ -337,6 +422,9 @@ class TunnelTab(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
 
     def _generate(self) -> None:
+        if self.paths is None:
+            QMessageBox.information(self, "No day folder", "Choose the day folder first (Browse...).")
+            return
         schedule.generate(self.paths)
         self._load_plan()
         self.messages.appendPlainText("schedules written for runs that had none (see the console for details)")
@@ -351,7 +439,9 @@ class TunnelTab(QWidget):
             QMessageBox.information(self, "No run", "Pick a run in the table.")
             return
         speed = self.table.item(self.table.currentRow(), 3).text()
-        self._call(lambda r: r.start_run(plan_id, RunInputs(self.temp.value(), self.p_atm.value(), self.notes.text())))
+        inputs = RunInputs(temp_c=self.temp.value(), p_atm_pa=self.p_atm.value(), q_pa=self.q_pa.value() or None,
+                           notes=self.notes.text())
+        self._call(lambda r: r.start_run(plan_id, inputs))
         self.messages.appendPlainText(f"asked to start {plan_id}: the tunnel should be at {speed} m/s")
 
     def _abort(self) -> None:
@@ -377,6 +467,7 @@ class TunnelTab(QWidget):
         for box in (self.stand_port, self.pcb_port, self.daq_port):
             box.setEnabled(not recording)
         self.day.setEnabled(not recording)
+        self.browse.setEnabled(not recording)
 
     def _poll(self) -> None:
         if self.recorder is None:
@@ -388,7 +479,8 @@ class TunnelTab(QWidget):
         if self._last_run and not snap.run:
             self._load_plan()  # a run just ended: show it as recorded
         self._last_run = snap.run
-        self.session_label.setText(_dot(GOOD, f"recording {snap.session}  t = {snap.t:,.0f} s  "
+        folder = self.paths.root.name if self.paths is not None else "?"
+        self.session_label.setText(_dot(GOOD, f"recording into <b>{folder}</b>: {snap.session}  t = {snap.t:,.0f} s  "
                                               f"late ticks {snap.late_ticks}"))
         self._show_state(snap)
         self._show_devices(snap)
@@ -429,7 +521,8 @@ class TunnelTab(QWidget):
             age = "never" if math.isinf(h.age_s) else f"{h.age_s:.2f} s ago"
             parts.append(_dot(colour, f"{name} {h.rate_hz:.0f}/s, last {age}"))
         q = "" if math.isnan(snap.q) else f"   q {snap.q:.0f} Pa"
-        self.devices_label.setText("   ".join(parts) + q)
+        loadcell = f"<br>load cell: {snap.loadcell_status}" if snap.loadcell_status else ""
+        self.devices_label.setText("   ".join(parts) + q + loadcell)
 
     def _show_plots(self, snap: Snapshot) -> None:
         p = snap.plot
@@ -444,8 +537,8 @@ class TunnelTab(QWidget):
         self.steady_curve.setData(t, p["steady"] * top)
         for k, curve in enumerate(self.cmd_curves):
             curve.setData(t, p["cmd"][:, k])
-        self.fz_curve.setData(t, p["fz"], connect="finite")
-        self.my_curve.setData(t, p["my"], connect="finite")
+        for column, curve in self.load_curves.items():
+            curve.setData(t, p[column], connect="finite")
         self.taps_curve.setData(t, p["taps_mean"], connect="finite")
         self.taps_rolling_curve.setData(t, p["taps_rolling"], connect="finite")
         self.q_curve.setData(t, p["q"], connect="finite")

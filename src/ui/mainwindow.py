@@ -13,7 +13,6 @@ from src.ui.tabs.run_check_tab import RunCheckTab
 from src.ui.tabs.runs_tab import RunsTab
 from src.ui.tabs.session_tab import SessionTab
 from src.ui.tabs.train_tab import TrainTab
-from src.ui.tabs.run_check_tab import RunCheckTab
 from src.ui.tabs.tunnel_tab import TunnelTab
 
 

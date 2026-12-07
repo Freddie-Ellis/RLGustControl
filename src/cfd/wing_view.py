@@ -22,7 +22,6 @@ from src.config import CONFIG
 from src.ml.taps.cfd_taps import OUTPUT_DIR as TAP_SELECTIONS_DIR
 
 WING_GEOMETRY: Path = CONFIG.configs_dir.parent / "cad" / "uav" / "geometry.toml"
-# TODO: confirm the rig's taps are wired in this layout's order (DAQ channel i = the layout's tap i).
 TAPS_FILE: Path = TAP_SELECTIONS_DIR / "taps.parquet"
 
 

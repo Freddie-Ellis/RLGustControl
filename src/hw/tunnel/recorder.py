@@ -45,17 +45,31 @@ import polars as pl
 
 from src.config import CONFIG, ROOT
 from src.hw.clock import FixedRateClock
-from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.devices import LOAD_COLUMNS, TAP_COLUMNS, Devices, StandStatus, open_devices
+from src.hw.tunnel.day import EVENTS_FILE, DayPaths
+from src.hw.tunnel.devices import NI, TAP_COLUMNS, Devices, StandStatus, open_devices
+from src.hw.tunnel.loadcell import (
+    BRIDGE_COLUMNS,
+    COEFFICIENT_COLUMNS,
+    FREESTREAM_COLUMNS,
+    LOAD_COLUMNS,
+    MIN_Q_PA,
+    LoadCell,
+    coefficients,
+    freestream,
+    load_setup,
+    load_tare,
+    setup_summary,
+)
 from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, to_frame
 from src.hw.tunnel.taps import (
     RAW_COLUMNS,
-    TAP_LAYOUT_FILE,
     ZERO_S,
     TapCalibration,
+    TapMap,
     TapZero,
+    day_tap_map,
+    design_tap_map,
     raw_means,
-    tap_channels,
 )
 from src.ml.atomic import atomic_write_text, replace, tmp_path
 
@@ -66,6 +80,7 @@ FLUSH_S: float = 5.0  # chunk length of the continuous files
 STALL_S: dict[str, float] = {"pcb": 0.5, "taps": 0.5, "daq": 0.5, "stand": 1.0}
 TAP_VIEW_TICKS: int = 20  # the live tap contour averages this many ticks (0.2 s)
 TAP_ROLLING_TICKS: int = 50  # the live mean-tap plot's rolling mean (0.5 s)
+PLOT_LOADS: list[str] = [*LOAD_COLUMNS, *FREESTREAM_COLUMNS]  # the live plots' loads: forces, moments, lift, drag
 PRESS_PA: float = 30.0  # a hand-pressed tap: moved at least this (noise is ~0.3 Pa)...
 PRESS_RATIO: float = 3.0  # ...and this many times more than any other tap
 ALPHA_TOL_DEG: float = 0.2  # TODO: the stand locks to ~0.2 mm; confirm on the rig. Reached alpha within this
@@ -82,7 +97,9 @@ TICK_SCHEMA: dict[str, Any] = {
     "pcb_samples": pl.UInt16, "tap_samples": pl.UInt16, "daq_samples": pl.UInt16,
     **{f"cmd_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
     **{f"target_{k:02d}": pl.Float32 for k in range(N_SURFACES)},
-    "q": pl.Float32, "temp_c": pl.Float32, **dict.fromkeys(LOAD_COLUMNS, pl.Float32),
+    "q": pl.Float32, "temp_c": pl.Float32, **dict.fromkeys(BRIDGE_COLUMNS, pl.Float32),
+    **dict.fromkeys(LOAD_COLUMNS, pl.Float32), **dict.fromkeys(FREESTREAM_COLUMNS, pl.Float32),
+    **dict.fromkeys(COEFFICIENT_COLUMNS, pl.Float32),
     **dict.fromkeys(TAP_COLUMNS, pl.Float32),
 }
 
@@ -150,6 +167,7 @@ class RunInputs:
     """What the operator enters for a run (meta.json)."""
     temp_c: float | None = None
     p_atm_pa: float | None = None
+    q_pa: float | None = None  # the tunnel's q as read off its gauge, when no q signal is wired into the DAQ
     notes: str = ""
 
 
@@ -228,13 +246,14 @@ class Snapshot:
     q: float
     late_ticks: int
     messages: list[str]
-    plot: dict[str, np.ndarray]  # t, alpha, alpha_target, steady, cmd (T, 12), fz, my, q, taps_mean, taps_rolling
+    plot: dict[str, np.ndarray]  # t, alpha, alpha_target, steady, cmd (T, 12), PLOT_LOADS, q, taps_mean, taps_rolling
     taps_pa: np.ndarray | None  # the 48 taps over the last TAP_VIEW_TICKS [Pa], layout order; None without frames
     taps_working: np.ndarray | None  # (48,) bool: False for a tap whose channel is off-scale (sensor broken)
     tap_zero: str  # when the zero in use was taken ("" if none: taps_pa is then swamped by the sensor offsets)
     tap_zeroing: bool  # a zero is being taken
     tap_status: str  # the PCB's ADC health: which answer, CRC errors, missed and dropped frames
     tap_pressed: str  # the channel that moved most, for mapping by hand ("" while none stands out)
+    loadcell_status: str  # the load cell: "" without the NI DAQ, else what it is missing or which tare it uses
 
 
 # ---- Recorder -------------------------------------------------------------------------------------------------------
@@ -265,7 +284,15 @@ class Recorder:
         self.stand: StandStatus | None = None
         self.last_seen: dict[str, float] = {}
         self.arrivals: dict[str, deque[tuple[float, int]]] = {s: deque() for s in ("pcb", "taps", "daq", "stand")}
-        self.taps = TapCalibration(TapZero.load(paths.tap_zero_file))
+        # the taps as the day workbook's Tap map tab gives them (the design master, loudly, if it has none)
+        self.tap_map_problem = ""
+        try:
+            tap_map: TapMap = day_tap_map(paths)
+        except (OSError, ValueError, KeyError) as error:
+            tap_map, self.tap_map_problem = design_tap_map(), str(error)
+        self.taps = TapCalibration(TapZero.load(paths.tap_zero_file), tap_map)
+        # the load cell, with the NI DAQ: the day's setup (daq.json) and the tare in use; reloaded on reload_loadcell
+        self.loadcell: LoadCell | None = None
         self.zeroing: tuple[float, list[np.ndarray]] | None = None  # (end time, raw frames so far) while zeroing
         self.tap_view: deque[np.ndarray] = deque(maxlen=TAP_VIEW_TICKS)  # per-tick raw means
         self.taps_working = np.ones(CONFIG.rig.n_taps, dtype=bool)  # off-scale taps (broken sensors) are False
@@ -288,7 +315,10 @@ class Recorder:
 
     def start(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.devices = open_devices(self.specs["stand"], self.specs["pcb"], self.specs["daq"], self.now)
+        if self.specs["daq"] == NI:
+            self.loadcell = LoadCell(load_setup(self.paths), load_tare(self.paths))
+        self.devices = open_devices(self.specs["stand"], self.specs["pcb"], self.specs["daq"], self.now,
+                                    self.loadcell.setup if self.loadcell else None)
         self.writer = ChunkWriter(self.folder)
         atomic_write_text(self.folder / "session.json", json.dumps({
             "session": self.session, "start_time": self.started_utc.isoformat(), "devices": self.specs,
@@ -298,6 +328,9 @@ class Recorder:
         self._thread = threading.Thread(target=self._loop, name="recorder", daemon=True)
         self._thread.start()
         self._say(f"session {self.session} started, recording to {self.folder}")
+        source = Path(self.taps.tap_map.source).name
+        self._say(f"TAP MAP PROBLEM: {self.tap_map_problem}; using the design master ({source}) instead"
+                  if self.tap_map_problem else f"taps read where {source} (tab Tap map) says")
 
     def stop(self) -> None:
         """Abort any run, surfaces home (parked, watchdog off: nothing moves after), stop recording, close the devices."""
@@ -346,6 +379,11 @@ class Recorder:
     def stand_to(self, deg: float) -> None:
         """Move the stand by hand, between runs only."""
         self._commands.put(("stand_to", (deg,)))
+
+    def reload_loadcell(self) -> None:
+        """Re-read the day's load cell setup (daq.json) and tare: after editing daq.json or taking a tare. The
+        inputs and rate stay as opened (restart recording to change those)."""
+        self._commands.put(("reload_loadcell", ()))
 
     def zero_taps(self) -> None:
         """Take a wind-off zero of every pressure channel over the next ZERO_S (the tunnel must be off), save it with
@@ -468,7 +506,9 @@ class Recorder:
             return
         zero = TapZero.from_raw(np.concatenate(raw).astype(np.float64))
         zero.save(self.paths.tap_zero_file)
-        self.taps = TapCalibration(zero)
+        self.paths.tap_zeros_dir.mkdir(exist_ok=True)  # and kept by when, so no zero is ever overwritten
+        zero.save(self.paths.tap_zeros_dir / f"{datetime.fromisoformat(zero.time):%Y%m%d-%H%M%S}.json")
+        self.taps = TapCalibration(zero, self.taps.tap_map)
         self._say(f"taps zeroed: {zero.frames} frames averaged, saved to {self.paths.tap_zero_file}")
 
     def health(self, t: float) -> dict[str, DeviceHealth]:
@@ -558,6 +598,14 @@ class Recorder:
             else:
                 self.alpha_target = float(args[0])
                 self.devices.stand.go_to(self.alpha_target)
+        elif name == "reload_loadcell":
+            if self.loadcell is None:
+                self._say("the load cell is only read with the NI DAQ: nothing to reload")
+            else:
+                self.loadcell = LoadCell(load_setup(self.paths), load_tare(self.paths))
+                tare = self.loadcell.tare
+                self._say(f"load cell setup reloaded; tare {'from ' + tare.run if tare else 'none'}"
+                          + (f"; {self.loadcell.ready}" if self.loadcell.ready else ": loads and coefficients live"))
         elif name == "zero_taps":
             if not self.devices.on["taps"]:
                 self._say("the PCB is off: no taps to zero")
@@ -828,13 +876,14 @@ class Recorder:
             "alpha_mean_deg": stat("alpha", np.mean), "alpha_std_deg": stat("alpha", np.std),
             "temp_c": run.inputs.temp_c, "p_atm_pa": run.inputs.p_atm_pa, "rho_kg_m3": rho,
             "p_ref_pa": None,  # TODO: what the transducers' reference side connects to
-            "alpha_offset_deg": None,  # TODO: measured on the day
-            "loadcell_cal_file": None,  # TODO: which file
+            "alpha_offset_deg": self.loadcell.setup.alpha_offset_deg if self.loadcell else None,
+            # the DAQ setup and tare the tick rows' loads used (the raw volts are in the daq stream)
+            "loadcell": None if self.loadcell is None else setup_summary(self.loadcell.setup, self.loadcell.tare),
             "tap_cal_file": None,  # TODO: per-sensor sensitivities; the nominal one is in rig_params
             # the wind-off zero the tick rows' tap pressures used (the raw frames are in the taps stream)
             "tap_zero": None if self.taps.zero is None else {
                 "time": self.taps.zero.time, "frames": self.taps.zero.frames, "volts": list(self.taps.zero.volts)},
-            "tap_layout": file_hash(TAP_LAYOUT_FILE),
+            "tap_map": self.taps.tap_map.summary(),  # where each tap was read (the day workbook's Tap map)
             "devices": self.specs,
             "rig_params": CONFIG.rig.model_dump(mode="json"),
             "schedule_file": str(run.schedule_file),
@@ -864,10 +913,34 @@ class Recorder:
             **{f"target_{k:02d}": c for k, c in enumerate(self.target)},
         }
         means_daq = column_means(frames.get("daq"))
-        row["q"] = means_daq.get("q")
+        q = means_daq.get("q")
+        if q is None and run is not None:
+            q = run.inputs.q_pa  # read off the tunnel's gauge, when no q signal is wired in
+        row["q"] = q
         row["temp_c"] = means_daq.get("temp_c")
-        for c in LOAD_COLUMNS:
+        for c in BRIDGE_COLUMNS:
             row[c] = means_daq.get(c)
+        alpha = row["alpha"] if row["alpha"] is not None else (
+            None if math.isnan(self.alpha_target) else self.alpha_target)  # the stand off: alpha as set
+        if self.loadcell is not None:
+            alpha = self.loadcell.model_alpha(alpha)
+            volts = [means_daq.get(c) for c in BRIDGE_COLUMNS]
+            loads = None if None in volts else self.loadcell.loads(
+                np.array([volts], dtype=np.float64), np.array([math.nan if alpha is None else alpha]))
+        else:  # the mock DAQ gives loads straight away
+            values = [means_daq.get(c) for c in LOAD_COLUMNS]
+            loads = None if None in values else np.array([values], dtype=np.float64)
+        for i, c in enumerate(LOAD_COLUMNS):
+            row[c] = None if loads is None else float(loads[0, i])
+        # lift and drag need only alpha; the coefficients q too (else recompute them afterwards: loadcell.recompute)
+        known = loads is not None and alpha is not None
+        lift_drag = freestream(loads, np.array([alpha])) if known else None
+        for i, c in enumerate(FREESTREAM_COLUMNS):
+            row[c] = None if lift_drag is None else float(lift_drag[0, i])
+        coefs = (coefficients(loads, np.array([q]), np.array([alpha]))
+                 if known and q is not None and q >= MIN_Q_PA else None)
+        for i, c in enumerate(COEFFICIENT_COLUMNS):
+            row[c] = None if coefs is None else float(coefs[0, i])
         raw = raw_means(frames.get("taps"))
         if raw is not None:
             self.tap_view.append(raw)
@@ -894,20 +967,19 @@ class Recorder:
         others = np.delete(np.abs(pa), i)
         if abs(pa[i]) < PRESS_PA or abs(pa[i]) < PRESS_RATIO * float(others.max()):
             return ""
-        return f"moving: {tap_channels()[i]}  =  {TAP_COLUMNS[i]} in the tap map  ({pa[i]:+.0f} Pa)"
+        return f"moving: {self.taps.tap_map.channels[i]}  =  {TAP_COLUMNS[i]} in the tap map  ({pa[i]:+.0f} Pa)"
 
     def _publish(self, t: float, row: dict[str, Any]) -> None:
         # the working taps only: an off-scale sensor reads -15 kPa and would swamp the mean
         taps = [row[c] for c, ok in zip(TAP_COLUMNS, self.taps_working, strict=True) if ok and row[c] is not None]
         nan = math.nan
         self.plot.append((t, row["alpha"] if row["alpha"] is not None else nan, self.alpha_target,
-                          1.0 if row["steady"] else 0.0, row["fz"] if row["fz"] is not None else nan,
-                          row["my"] if row["my"] is not None else nan, row["q"] if row["q"] is not None else nan,
-                          float(np.mean(taps)) if taps else nan, *self.cmd))
+                          1.0 if row["steady"] else 0.0, *(nan if row[c] is None else row[c] for c in PLOT_LOADS),
+                          row["q"] if row["q"] is not None else nan, float(np.mean(taps)) if taps else nan, *self.cmd))
         if self.tick % 5:  # the UI polls at ~10 Hz: a fresh snapshot every 50 ms is plenty
             return
         array = np.array(self.plot, dtype=float)
-        names = ["t", "alpha", "alpha_target", "steady", "fz", "my", "q", "taps_mean"]
+        names = ["t", "alpha", "alpha_target", "steady", *PLOT_LOADS, "q", "taps_mean"]
         plot = {n: array[:, i] for i, n in enumerate(names)}
         plot["cmd"] = array[:, len(names):]
         plot["taps_rolling"] = pl.Series(plot["taps_mean"], nan_to_null=True).rolling_mean(
@@ -933,12 +1005,28 @@ class Recorder:
             target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
             taps_pa=taps_pa, taps_working=taps_working, tap_zero=self.taps.zero.time if self.taps.zero else "",
             tap_zeroing=self.zeroing is not None, tap_status=self.tap_status, tap_pressed=self._pressed(taps_pa),
+            loadcell_status=self._loadcell_status(),
         )
         with self._lock:
             self._snapshot = snapshot
 
+    def _loadcell_status(self) -> str:
+        if self.loadcell is None:
+            return ""
+        tare = self.loadcell.tare
+        return self.loadcell.ready or f"loads live: tare from {tare.run if tare else '?'}, alpha offset "                                       f"{self.loadcell.setup.alpha_offset_deg:+.2f} deg"
+
     def _say(self, text: str) -> None:
-        self.messages.append(f"{datetime.now():%H:%M:%S}  {text}")
+        """A message for the operator, also kept in the session's events.jsonl (on the session clock) so the day's
+        timeline can show pauses with their reasons, aborts, zeros and errors."""
+        now = datetime.now()
+        self.messages.append(f"{now:%H:%M:%S}  {text}")
+        try:
+            with (self.folder / EVENTS_FILE).open("a", encoding="utf-8") as events:
+                events.write(json.dumps({"t": round(self.now(), 3), "time": now.isoformat(timespec="seconds"),
+                                         "text": text}) + "\n")
+        except OSError:
+            pass  # the session folder is not there yet (or the disk failed: the write error is reported already)
 
 
 def column_means(frame: pl.DataFrame | None) -> dict[str, float]:

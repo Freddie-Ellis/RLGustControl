@@ -10,12 +10,16 @@ stream (RAW_COLUMNS), and calibrated on the PC, where calibration is easy to cha
     V = n * ADC_VREF_V / (ADC_GAIN * 2^23)            the bridge voltage
     p = (V - V0) / S                                    V0 the channel's wind-off zero, S = tap_sensitivity_v_per_pa
 
-The 48 taps are the channels the tap map (TAP_MAP_FILE) gives them. Tap n (tap_nn, n = 1..48) is the tap with n written
-next to it on the model; arrays of taps hold tap n at index n - 1 (TAP_COLUMNS). V0 comes from a wind-off zero
-(TapZero, the Wind Tunnel tab's Zero taps), saved with the day so a restarted recorder keeps it.
+The 48 taps are the channels the day's tap map gives them: the Tap map tab of the day workbook (<day>/<day>.xlsx,
+`day_tap_map`), which the recorder, the live contour and Run Check all read, so a channel changed there on the day is
+followed everywhere (each run's meta.json keeps the map it was recorded with). That tab is written from the design
+master, TAP_MAP_FILE (src/hw/tunnel/tap_map.py --write). Tap n (tap_nn, n = 1..48) is the tap with n written next to
+it on the model; arrays of taps hold tap n at index n - 1 (TAP_COLUMNS). V0 comes from a wind-off zero (TapZero, the
+Wind Tunnel tab's Zero taps), saved with the day so a restarted recorder keeps it.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
@@ -28,6 +32,7 @@ from numpy.typing import NDArray
 
 from src.config import CONFIG, ROOT
 from src.data.xlsx import read_sheet
+from src.hw.tunnel.day import DayPaths
 from src.ml.atomic import atomic_write_text
 
 # The tap layout in use: the confirmed one the model is built to (src/ml/taps/confirmed_taps.py --adopt); tap_nn is
@@ -39,6 +44,8 @@ TAP_LAYOUT_FILE: Path = ROOT / "src" / "ml" / "taps" / "selections" / "taps.parq
 # 2k on the right mirroring 2k - 1 on the left. Its "old order" is the tap's number in the CFD selection it came from.
 TAP_MAP_FILE: Path = TAP_LAYOUT_FILE.parent / "Tap map.xlsx"
 TAP_MAP_SHEET: str = "Confirm Tap locations"
+DAY_TAP_SHEET: str = "Tap map"  # the day workbook's tab the recorder and the UI read the taps from
+SKINS: dict[str, int] = {"upper": 0, "lower": 1}  # cfd_taps UPPER, LOWER
 N_ADCS: int = 8
 ADC_CHANNELS: int = 8
 N_RAW: int = N_ADCS * ADC_CHANNELS
@@ -84,36 +91,128 @@ class TapChannel:
     def __str__(self) -> str:
         return f"{self.board}{self.adc} ch{self.channel}" + ("" if self.confirmed else " (provisional)")
 
+    @staticmethod
+    def parse(text: str) -> TapChannel:
+        """From the way it is written, e.g. "A1 ch6" (board, ADC, channel)."""
+        found = re.fullmatch(r"\s*([AB])\s*(\d)\s*ch\s*(\d)\s*(\(provisional\))?\s*", text or "", flags=re.I)
+        if found is None:
+            raise ValueError(f"{text!r} is not a sensor channel (written like 'A1 ch6')")
+        return TapChannel(board=found.group(1).upper(), adc=int(found.group(2)), channel=int(found.group(3)),
+                          confirmed=found.group(4) is None)
+
+
+def _check_channels(channels: tuple[TapChannel, ...], source: str) -> None:
+    """Every board, ADC and channel in range, and no two taps on one channel."""
+    bad = [TAP_COLUMNS[i] for i, c in enumerate(channels)
+           if c.board not in "AB" or not 1 <= c.adc <= 4 or not 0 <= c.channel < ADC_CHANNELS]
+    if bad:
+        raise ValueError(f"{source}: board (A, B), ADC (1-4) or channel (0-7) out of range for {', '.join(bad)}")
+    on_channel: dict[int, list[int]] = {}
+    for i, c in enumerate(channels):
+        on_channel.setdefault(c.raw, []).append(i)
+    shared = [f"{channels[taps[0]]}: " + " and ".join(TAP_COLUMNS[i] for i in taps)
+              for taps in on_channel.values() if len(taps) > 1]
+    if shared:
+        raise ValueError(f"{source}: two taps on one sensor channel ({'; '.join(shared)})")
+
+
+def _by_number(rows: list[list[str | None]], at: int, source: str) -> list[list[str | None]]:
+    """The rows of taps 1..n_taps in order, from a sheet's tap number column."""
+    by_tap = {int(float(str(r[at]))): r for r in rows if r[at] not in (None, "")}
+    numbers = list(range(1, CONFIG.rig.n_taps + 1))
+    if sorted(by_tap) != numbers:
+        raise ValueError(f"{source} must number its taps 1..{CONFIG.rig.n_taps}, as on the model")
+    return [by_tap[n] for n in numbers]
+
 
 @cache
 def tap_channels(path: Path = TAP_MAP_FILE) -> tuple[TapChannel, ...]:
-    """Where each tap is read (tap n at index n - 1), from the tap map's board, ADC, channel and mapping columns."""
+    """The design master's channels (tap n at index n - 1): TAP_MAP_FILE's board, ADC, channel and mapping columns.
+    What a day workbook's Tap map is written from; the recorder and the UI read the day's (`day_tap_map`)."""
     headers, rows = read_sheet(path, TAP_MAP_SHEET)
     at = {name: headers.index(name) for name in ("order", "board", "ADC", "channel", "mapping")}
-    by_tap = {int(float(r[at["order"]])): r for r in rows if r[at["order"]] not in (None, "")}
-    numbers = range(1, CONFIG.rig.n_taps + 1)
-    if sorted(by_tap) != list(numbers):
-        raise ValueError(f"{path.name} must number its taps 1..{CONFIG.rig.n_taps}, as on the model")
-    out = tuple(TapChannel(board=str(r[at["board"]]).strip(), adc=int(float(r[at["ADC"]])),
-                           channel=int(float(r[at["channel"]])),
+    out = tuple(TapChannel(board=str(r[at["board"]]).strip(), adc=int(float(str(r[at["ADC"]]))),
+                           channel=int(float(str(r[at["channel"]]))),
                            confirmed=str(r[at["mapping"]] or "").strip().lower() == "confirmed")
-                for r in (by_tap[n] for n in numbers))
-    bad = [TAP_COLUMNS[i] for i, c in enumerate(out) if c.board not in "AB" or not 1 <= c.adc <= 4 or not 0 <= c.channel < ADC_CHANNELS]
-    if bad:
-        raise ValueError(f"{path.name}: board (A, B), ADC (1-4) or channel (0-7) out of range for {', '.join(bad)}")
-    on_channel: dict[int, list[int]] = {}
-    for i, c in enumerate(out):
-        on_channel.setdefault(c.raw, []).append(i)
-    shared = [f"{out[taps[0]].board}{out[taps[0]].adc} ch{out[taps[0]].channel}: "
-              + " and ".join(TAP_COLUMNS[i] for i in taps) for taps in on_channel.values() if len(taps) > 1]
-    if shared:
-        raise ValueError(f"{path.name}: two taps on one sensor channel ({'; '.join(shared)})")
+                for r in _by_number(rows, at["order"], path.name))
+    _check_channels(out, path.name)
     return out
 
 
 def tap_index() -> NDArray[np.int64]:
-    """Column of each tap among the 64 raw channels, from the tap map."""
+    """Column of each tap among the 64 raw channels, from the design master (the mock PCB writes its frames so)."""
     return np.array([c.raw for c in tap_channels()], dtype=np.int64)
+
+
+@dataclass(frozen=True)
+class TapMap:
+    """The taps as a day workbook's Tap map tab gives them, tap n at index n - 1: where each is read, where it is (CFD
+    axes [m]: x aft, y right), its skin (SKINS) and group."""
+    source: str  # the workbook it was read from
+    channels: tuple[TapChannel, ...]
+    x: NDArray[np.float64]
+    y: NDArray[np.float64]
+    surface: NDArray[np.int64]
+    group: tuple[str, ...]
+
+    @property
+    def index(self) -> NDArray[np.int64]:
+        """Column of each tap among the 64 raw channels."""
+        return np.array([c.raw for c in self.channels], dtype=np.int64)
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        """Each tap's short label: wing, skin, group and where it is read, e.g. "left upper LEV, A1 ch6"."""
+        skin = {v: k for k, v in SKINS.items()}
+        return tuple(f"{'left' if y < 0 else 'right'} {skin[int(s)]} {g}, {c.board}{c.adc} ch{c.channel}"
+                     for y, s, g, c in zip(self.y, self.surface, self.group, self.channels, strict=True))
+
+    def summary(self) -> dict[str, Any]:
+        """What a run's meta.json keeps: where it came from and each tap's channel."""
+        return {"source": self.source, "channels": [str(c) for c in self.channels],
+                "raw": self.index.tolist()}
+
+
+@cache
+def _read_tap_map(workbook: Path, _modified: float) -> TapMap:
+    headers, rows = read_sheet(workbook, DAY_TAP_SHEET)
+    names = ("Tap (order)", "Group", "Skin", "x CFD (mm)", "y CFD (mm)", "DAQ channel")
+    missing = [n for n in names if n not in headers]
+    if missing:
+        raise ValueError(f"{workbook.name}, tab {DAY_TAP_SHEET!r}, has no column {', '.join(missing)}: write it with "
+                         f"python -m src.hw.tunnel.tap_map --write")
+    at = {n: headers.index(n) for n in names}
+    taps = _by_number(rows, at["Tap (order)"], f"{workbook.name} ({DAY_TAP_SHEET})")
+    try:
+        channels = tuple(TapChannel.parse(str(r[at["DAQ channel"]] or "")) for r in taps)
+    except ValueError as error:
+        raise ValueError(f"{workbook.name} ({DAY_TAP_SHEET}): {error}") from None
+    _check_channels(channels, f"{workbook.name} ({DAY_TAP_SHEET})")
+    return TapMap(source=str(workbook), channels=channels,
+                  x=np.array([float(str(r[at["x CFD (mm)"]])) / 1e3 for r in taps]),
+                  y=np.array([float(str(r[at["y CFD (mm)"]])) / 1e3 for r in taps]),
+                  surface=np.array([SKINS[str(r[at["Skin"]]).strip().lower()] for r in taps], dtype=np.int64),
+                  group=tuple(str(r[at["Group"]] or "").strip() for r in taps))
+
+
+def read_tap_map(workbook: Path) -> TapMap:
+    """The Tap map tab of a day workbook (read again whenever the file changes)."""
+    return _read_tap_map(workbook, workbook.stat().st_mtime)
+
+
+def day_tap_map(paths: DayPaths) -> TapMap:
+    """The day's tap map: the Tap map tab of <day>/<day>.xlsx."""
+    return read_tap_map(paths.plan_file)
+
+
+@cache
+def design_tap_map(layout: Path = TAP_LAYOUT_FILE) -> TapMap:
+    """The design master's map (TAP_MAP_FILE's channels, the layout in use's positions): what a day workbook's Tap
+    map is written from; only used directly when a day has none."""
+    taps = pl.read_parquet(layout).sort("order")
+    return TapMap(source=str(TAP_MAP_FILE), channels=tap_channels(), x=taps["x"].to_numpy().astype(np.float64),
+                  y=taps["y"].to_numpy().astype(np.float64), surface=taps["surface"].to_numpy().astype(np.int64),
+                  group=tuple(taps["group"].to_list()))
 
 
 def raw_means(frame: pl.DataFrame | None) -> NDArray[np.float64] | None:
@@ -151,12 +250,12 @@ class TapZero:
 
 
 class TapCalibration:
-    """Raw codes -> volts above the zero -> tap pressures [Pa]."""
+    """Raw codes -> volts above the zero -> tap pressures [Pa], the taps read where `tap_map` says."""
 
-    def __init__(self, zero: TapZero | None) -> None:
-        self.zero = zero
+    def __init__(self, zero: TapZero | None, tap_map: TapMap) -> None:
+        self.zero, self.tap_map = zero, tap_map
         self._zero_v = np.zeros(N_RAW) if zero is None else np.asarray(zero.volts)
-        self._taps = tap_index()
+        self._taps = tap_map.index
 
     def volts(self, raw: NDArray[np.float64]) -> NDArray[np.float64]:
         """Every channel's voltage above its zero (the raw voltage while there is none) [V]; raw (..., N_RAW)."""

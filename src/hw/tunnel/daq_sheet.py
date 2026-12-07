@@ -16,7 +16,7 @@ from pathlib import Path
 from src.config import CONFIG
 from src.data.xlsx import find_rows, write_cells
 from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.taps import TAP_COLUMNS, tap_channels
+from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
 from src.ml.taps.confirmed_taps import CONFIRM_FILE, read_confirmed
 
 SHEET_NAME: str = "DAQ channels.xlsx"
@@ -29,7 +29,6 @@ COLUMN: dict[str, str] = {
 
 PCB = "Kestrel master board: ESP32-S3 (Waveshare DEV-KIT-N8R8), native USB"
 SERVO_GPIO = (17, 18, 8, 9, 14, 1, 2, 42, 41, 40, 39, 21)  # headers S1..S12, board guide
-NO_DAQ_DRIVER = "TODO: the DAQ driver (nidaqmx) is not written; the recorder runs the DAQ as mock or off"
 
 TIME: dict[str, dict[str, str]] = {
     "t": {
@@ -71,11 +70,16 @@ STAND: dict[str, dict[str, str]] = {
 }
 
 LOAD_CELL = {
-    f"raw_{k}": {
+    f"lc_{k}": {
         "device": "NI USB-6251 BNC (16-bit, 1.25 MS/s, 8 differential AI on BNC; USB-B into a USB-A port)",
-        "channel": "TODO: which AI (AI0..AI7) each bridge is on",
+        "channel": "TODO: which AI (AI0..AI7) each bridge is on (<day>/daq.json bridges)",
         "resolution": "16-bit",
-        "code": NO_DAQ_DRIVER,
+        "sample rate": "1000 per input (daq.json rate_hz), hardware-timed",
+        "saved at": "every sample, raw volts (daq/*.parquet lc_0..lc_5); per tick: their means, the tared loads in "
+                    "model axes about the moment reference point (fx..mz) and the coefficients (C_L..C_n)",
+        "calibration": "TODO: the 6x6 matrix from the certificate, the axes (push the model), the load cell's centre, "
+                       "the alpha offset: <day>/daq.json. Wind-off tare against alpha from a tare run",
+        "code": "src/hw/tunnel/devices.py NiDaq -> src/hw/tunnel/loadcell.py",
     } for k in range(6)
 }
 TUNNEL = {
@@ -107,7 +111,7 @@ OFF_SCALE_CHANNELS: frozenset[int] = frozenset({8 * 5 + 5, 8 * 7 + 2})
 
 
 def adc_channel(tap: int) -> str:
-    where = tap_channels()[tap]
+    where = day_tap_map(DayPaths()).channels[tap]  # the day workbook's Tap map
     adc, c = divmod(where.raw, 8)
     return (f"Board {where.board} ADC {where.adc} channel {c} = taps adc{adc}_ch{c}"
             + (". OFF-SCALE on 6 Dec 2026 (-39 mV, wind off): sensor broken or unplugged" if where.raw in
@@ -142,7 +146,7 @@ TAPS = {
     } for i in range(CONFIG.rig.n_taps)
 }
 
-HEADERS_CHECKED: frozenset[int] = frozenset({2, 7, 8})  # surfaces whose header was confirmed on the model
+HEADERS_CHECKED: frozenset[int] = frozenset(range(12))  # surfaces whose header was confirmed on the model: all, 7 Dec
 SURFACES = {
     f"cmd_{k:02d}": {
         "physical source": "Recorder -> PCB -> servo header S" + str(CONFIG.rig.servo_headers[k]),
@@ -150,14 +154,14 @@ SURFACES = {
         "signal type": "50 Hz servo PWM, pulse width in us",
         "device": PCB + " (MCPWM, firmware src/hw/pcb)",
         "channel": f"Header S{CONFIG.rig.servo_headers[k]}, GPIO {SERVO_GPIO[CONFIG.rig.servo_headers[k] - 1]} "
-                   + ("(checked on the model 6 Dec 2026)" if k in HEADERS_CHECKED else "(TODO: check on the model)"),
+                   + ("(checked on the model)" if k in HEADERS_CHECKED else "(TODO: check on the model)"),
         "saved at": "every tick (tick cmd_xx, deg) and the pulse the PCB output (pcb us_xx, every 20 ms)",
         "range": f"{CONFIG.rig.min_deg[k]:g} to {CONFIG.rig.max_deg[k]:g} deg (CONFIG.rig travel: the servo limits; "
                  "splitters open one way, upper up and lower down. TODO: each surface's wall, measured on the model)",
         "resolution": "about 0.5 deg (5 us servo dead band)",
         "calibration": f"us = {CONFIG.rig.servo_neutral_us[k]} + {CONFIG.rig.servo_us_per_deg[k]:.3f} * deg "
                        "(spec sheet: 1500 us centre, 500/2500 us = -+90 deg; 1000-2000 us gave about 90 deg on the bench; "
-                       "TODO: trim and measure on the model, CONFIG.rig)",
+                       "neutral: 1500 us set flush on the model, 7 Dec 2026; TODO: measure the scale on the model, CONFIG.rig)",
         "code": "src/hw/tunnel/recorder.py -> SerialPcb.command: a U line every 10 ms; firmware clamps to 500-2500 us "
                 "and to this channel's own limits, " + "{}-{} us".format(*CONFIG.rig.servo_limits_us()[CONFIG.rig.servo_headers[k] - 1])
                 + " (L command, saved in flash, sent from CONFIG.rig.servo_limits_us on every connect)",

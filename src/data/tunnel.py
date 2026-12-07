@@ -11,17 +11,27 @@ Every row of every stream carries run, segment, phase and steady, so most questi
 
 `steady_points` gives one row per segment: the means of the tick columns over its hold window, which is what
 comparing with CFD or training the autoencoder on static points needs.
+
+`day_timeline` puts the whole day on one clock (seconds since its first session started; every session has its own
+clock): every run with its status, every pause with its reason, the recorder's events, and a 1 s overview.
+`day_stream` reads any stretch of a stream on that clock, across sessions.
 """
 
 import argparse
 import json
+import math
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import polars as pl
 
-from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.day import EVENTS_FILE, DayPaths
 
 RUN_MARGIN_S: float = 2.0  # run_stream's default: this much before and after the run, for its start and end transients
+OVERVIEW_STEP_S: float = 1.0  # day_timeline's overview: one row per this
+PAUSE_REASON_S: float = 1.0  # a pause's reason: the PAUSED event within this of its start
+DAY_STREAM_ROWS: int = 20_000  # day_stream thins a long stretch to about this many rows (every k-th row)
 
 
 def stream(paths: DayPaths, name: str, session: str | None = None) -> pl.LazyFrame:
@@ -78,6 +88,155 @@ def build_runs(paths: DayPaths) -> pl.DataFrame:
     if rows:
         table.write_parquet(paths.data_dir / "runs.parquet")
     return table
+
+
+# ---- The whole day on one clock -------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DayTimeline:
+    """A day's sessions, runs, pauses and events on one clock: day_s, seconds since `origin`."""
+    origin: datetime  # when the day's first session started (local time)
+    sessions: pl.DataFrame  # session, offset_s (its t = 0 on the day clock): day_s = offset_s + t
+    runs: pl.DataFrame  # run, plan_id, attempt, status, start_s, end_s
+    pauses: pl.DataFrame  # run, start_s, end_s, reason
+    events: pl.DataFrame  # day_s, time (wall clock), text: every recorder message (sessions recorded since 7 Dec)
+    # day_s, alpha, taps_median: OVERVIEW_STEP_S means (the median tap: dead sensors ignored); joined: False where the
+    # next row is not the next step (no recording in between), so a plot leaves the gap empty
+    overview: pl.DataFrame
+
+    @property
+    def end_s(self) -> float:
+        return float(self.overview["day_s"].max() or 0.0) if self.overview.height else 0.0  # type: ignore[arg-type]
+
+
+def _sessions(paths: DayPaths) -> tuple[datetime, pl.DataFrame]:
+    rows = []
+    for folder in sorted(paths.continuous_dir.glob("*/session.json")):
+        info = json.loads(folder.read_text())
+        rows.append((info["session"], datetime.fromisoformat(info["start_time"]).astimezone()))
+    if not rows:
+        raise FileNotFoundError(f"no recording sessions in {paths.continuous_dir}")
+    origin = min(start for _, start in rows)
+    return origin, pl.DataFrame({"session": [r[0] for r in rows],
+                                 "offset_s": [(start - origin).total_seconds() for _, start in rows]})
+
+
+def _events(paths: DayPaths, sessions: pl.DataFrame) -> pl.DataFrame:
+    rows = []
+    for session, offset in sessions.iter_rows():
+        file = paths.continuous_dir / session / EVENTS_FILE
+        if file.is_file():
+            for line in file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    event = json.loads(line)
+                    rows.append({"day_s": offset + float(event["t"]), "time": event["time"], "text": event["text"]})
+    schema = {"day_s": pl.Float64, "time": pl.String, "text": pl.String}
+    return pl.DataFrame(rows, schema=schema).sort("day_s") if rows else pl.DataFrame(schema=schema)
+
+
+def paused_spans(tick: pl.DataFrame, time: str = "t") -> pl.DataFrame:
+    """The stretches of `tick` (sorted by `time`) whose phase is "paused": run, start_s, end_s (on `time`'s clock)."""
+    paused = pl.col("phase") == "paused"
+    return (tick.select("run", time, paused.alias("paused"))
+            .with_columns(block=(pl.col("paused") != pl.col("paused").shift(1)).fill_null(True).cum_sum())
+            .filter(pl.col("paused"))
+            .group_by("block").agg(pl.col("run").first(), pl.col(time).min().alias("start_s"),
+                                   pl.col(time).max().alias("end_s"))
+            .drop("block").sort("start_s"))
+
+
+def day_timeline(paths: DayPaths) -> DayTimeline:
+    """The whole day on one clock (see DayTimeline). Reads every session's tick stream once (a few columns)."""
+    origin, sessions = _sessions(paths)
+    offsets = sessions.lazy()
+    tick = (stream(paths, "tick").join(offsets, on="session")
+            .select("session", "run", "phase", "alpha", (pl.col("offset_s") + pl.col("t")).alias("day_s"),
+                    pl.col("^tap_.*$"))
+            .sort("day_s").collect())
+    # each tap's mean per step, then the median tap: a dead sensor (-15 kPa) does not drag it
+    overview = (tick.group_by((pl.col("day_s") // OVERVIEW_STEP_S * OVERVIEW_STEP_S).alias("bucket"))
+                .agg(pl.col("alpha").mean(), pl.col("^tap_.*$").mean())
+                .select(pl.col("bucket").alias("day_s"), "alpha",
+                        pl.concat_list(pl.col("^tap_.*$")).list.median().alias("taps_median"))
+                .sort("day_s")
+                .with_columns(joined=(pl.col("day_s").shift(-1) - pl.col("day_s") <= 1.5 * OVERVIEW_STEP_S)
+                              .fill_null(False)))
+    pauses = paused_spans(tick, "day_s")
+    events = _events(paths, sessions)
+    said = events.filter(pl.col("text").str.contains("PAUSED: "))
+    reasons = []
+    for start in pauses["start_s"]:
+        near = said.filter((pl.col("day_s") - start).abs() <= PAUSE_REASON_S)
+        reasons.append(near["text"][0].split("PAUSED: ", 1)[1] if near.height else "")
+    pauses = pauses.with_columns(reason=pl.Series(reasons, dtype=pl.String))
+    runs = []
+    offset_of = dict(sessions.iter_rows())
+    for run in paths.recorded_runs():
+        m = meta(paths, run)
+        offset = offset_of.get(str(m["session"]))
+        if offset is None:
+            continue
+        runs.append({"run": run, "plan_id": str(m["plan_id"]), "attempt": int(m["attempt"]),  # type: ignore[call-overload]
+                     "status": str(m["status"]), "start_s": offset + float(m["t_start"]),  # type: ignore[arg-type]
+                     "end_s": offset + float(m["t_end"])})  # type: ignore[arg-type]
+    run_schema = {"run": pl.String, "plan_id": pl.String, "attempt": pl.Int64, "status": pl.String,
+                  "start_s": pl.Float64, "end_s": pl.Float64}
+    return DayTimeline(origin=origin, sessions=sessions,
+                       runs=pl.DataFrame(runs, schema=run_schema).sort("start_s"), pauses=pauses, events=events,
+                       overview=overview)
+
+
+def day_stream(paths: DayPaths, timeline: DayTimeline, name: str, start_s: float, end_s: float,
+               max_rows: int = DAY_STREAM_ROWS) -> pl.DataFrame | None:
+    """One stream (tick, pcb, daq, stand: not the raw taps) from start_s to end_s on the day clock, with a day_s
+    column, across sessions; thinned to about max_rows (every k-th row) over a long stretch. None if nothing.
+
+    Tick rows of sessions recorded before 7 Dec 2026 lose their tap_xx: those are the old tap numbers (tap_00 ..
+    tap_47), which would read as the wrong taps beside the new ones (tap_01 .. tap_48, the numbers on the model)."""
+    parts = []
+    for session, offset in timeline.sessions.iter_rows():
+        try:
+            part = (stream(paths, name, session)
+                    .filter(pl.col("t").is_between(start_s - offset, end_s - offset))
+                    .with_columns(day_s=pl.col("t") + offset).collect())
+        except (FileNotFoundError, pl.exceptions.ComputeError):  # this session did not record that stream
+            continue
+        if "tap_00" in part.columns:  # the old tap numbers: see above
+            part = part.drop(pl.col("^tap_.*$"))
+        if part.height:
+            parts.append(part)
+    if not parts:
+        return None
+    frame = pl.concat(parts, how="diagonal_relaxed").sort("day_s")
+    every = math.ceil(frame.height / max_rows)
+    return frame.gather_every(every) if every > 1 else frame
+
+
+def day_items(timeline: DayTimeline) -> pl.DataFrame:
+    """Everything that happened on the day, in time order, for a list to pick from: start_s, end_s, kind ("run",
+    "pause", "event"), what (the run ID, "pause" or "event"), detail, status (a run's; "" else)."""
+    runs = timeline.runs.select(
+        "start_s", "end_s", pl.lit("run").alias("kind"), pl.col("run").alias("what"),
+        pl.format("{}, {} s (plan {}, attempt {})", "status", (pl.col("end_s") - pl.col("start_s")).round(0).cast(pl.Int64),
+                  "plan_id", "attempt").alias("detail"), "status")
+    pauses = timeline.pauses.select(
+        "start_s", "end_s", pl.lit("pause").alias("kind"), pl.lit("pause").alias("what"),
+        pl.format("{} paused {} s: {}", "run", (pl.col("end_s") - pl.col("start_s")).round(0).cast(pl.Int64),
+                  pl.when(pl.col("reason") != "").then("reason").otherwise(pl.lit("reason not logged"))
+                  ).alias("detail"), pl.lit("").alias("status"))
+    events = timeline.events.filter(~pl.col("text").str.contains("PAUSED: ")).select(  # pauses are listed above
+        pl.col("day_s").alias("start_s"), pl.col("day_s").alias("end_s"), pl.lit("event").alias("kind"),
+        pl.lit("event").alias("what"), pl.col("text").alias("detail"), pl.lit("").alias("status"))
+    return pl.concat([runs, pauses, events]).sort("start_s")
+
+
+def tap_median(tick: pl.DataFrame) -> pl.Series:
+    """The median of every tap_xx per row [Pa] (null where there is none): one line for all the taps that a dead
+    sensor (-15 kPa) cannot drag."""
+    taps = [c for c in tick.columns if c.startswith("tap_")]
+    if not taps:
+        return pl.Series("tap_median", [None] * tick.height, dtype=pl.Float64)
+    return tick.select(pl.concat_list(taps).list.median().alias("tap_median")).to_series()
 
 
 if __name__ == "__main__":

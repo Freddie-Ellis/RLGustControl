@@ -5,14 +5,15 @@
     pcb     the team's PCB (ESP32-S3, firmware src/hw/pcb), native USB: the 12 servo commands out (pulse widths,
             from CONFIG.rig's servo calibration), its status lines in (drain) and the raw pressure frames of all 64
             ADC channels in (drain_taps; calibrated in taps.py)
-    daq     the load cell (6 bridges), maybe q and air temperature
-            TODO: make, model and driver (photos pending); only the mock exists
+    daq     the NI USB-6251 BNC (NiDaq, nidaqmx): the load cell's six outputs as raw volts (lc_0 .. lc_5), and q
+            and air temperature if wired in; the day's setup is <day>/daq.json (src/hw/tunnel/loadcell.py, which also
+            turns the volts into loads). Needs NI-DAQmx installed (python -m nidaqmx installdriver, as admin)
 
 Every device timestamps what it receives on the recorder's session clock (seconds since the session started), as it
 arrives, so the three streams line up. A device's `drain()` returns everything since the last call as a DataFrame with
 `t` first (None if nothing came).
 
-A device spec is "mock" or a serial port name ("COM5").
+A device spec is "off", "mock", a serial port name ("COM5"), or for the DAQ NI ("NI USB-6251").
 """
 
 import math
@@ -29,6 +30,7 @@ import torch
 
 from src.config import CONFIG
 from src.hw.mock import MockTunnelIO, MockTunnelParams
+from src.hw.tunnel.loadcell import BRIDGE_COLUMNS, LOAD_COLUMNS, DaqSetup
 from src.hw.tunnel.taps import RAW_COLUMNS, TAP_COLUMNS, TAP_RATE_HZ, TAPS_SCHEMA, parse_frame, raw_from_pascals
 
 type Clock = Callable[[], float]
@@ -48,7 +50,8 @@ MOCK_TEMP_C: float = 20.0
 MOCK_POLL_GAP_S: float = 0.004  # drains closer than this after a simulation share it (same tick)
 MOCK_RATE_HZ: float = 500.0  # mock PCB and DAQ rate: the mock simulates each sample in Python, 1 kHz costs a third of a tick
 
-LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]
+NI_READ_S: float = 0.02  # the NI DAQ's samples are collected this often
+NI_BUFFER_S: float = 5.0  # its driver buffer: this long without a read before samples are lost
 STAND_SCHEMA: dict[str, Any] = {"t": pl.Float64, "ms": pl.UInt32, "count": pl.Int32, "aoa_deg": pl.Float32,
                                 "target_deg": pl.Float32, "state": pl.String, "homed": pl.Boolean}
 
@@ -582,10 +585,89 @@ class MockDaq:
         pass
 
 
+# ---- NI DAQ (load cell) ---------------------------------------------------------------------------------------------
+
+class NiDaq:
+    """The NI USB-6251: every input of the day's DaqSetup, hardware-timed and continuous, collected by a thread every
+    NI_READ_S. drain() gives t, the bridges' raw volts (lc_0 .. lc_5, the load cell's own order) and q [Pa] and temp_c
+    if they are wired in. Each sample is timed back from when its block arrived, at the sample rate."""
+
+    def __init__(self, setup: DaqSetup, clock: Clock) -> None:
+        import nidaqmx  # only with the real DAQ: needs NI-DAQmx installed
+        from nidaqmx.constants import AcquisitionType, TerminalConfiguration
+
+        self.setup, self.clock = setup, clock
+        terminal = {"diff": TerminalConfiguration.DIFF, "rse": TerminalConfiguration.RSE,
+                    "nrse": TerminalConfiguration.NRSE}[setup.terminal]
+        inputs = [*setup.bridges, *([setup.q_input] if setup.q_input else []),
+                  *([setup.temp_input] if setup.temp_input else [])]
+        self.task = nidaqmx.Task()
+        for name in inputs:
+            self.task.ai_channels.add_ai_voltage_chan(f"{setup.device}/{name}", terminal_config=terminal,
+                                                      min_val=-setup.range_v, max_val=setup.range_v)
+        self.task.timing.cfg_samp_clk_timing(setup.rate_hz, sample_mode=AcquisitionType.CONTINUOUS,
+                                             samps_per_chan=int(setup.rate_hz * NI_BUFFER_S))
+        self.task.start()
+        self._frames: list[pl.DataFrame] = []
+        self._log: deque[str] = deque([f"NI DAQ {setup.device}: {', '.join(inputs)} at {setup.rate_hz:g} Hz"],
+                                      maxlen=STAND_LOG_LINES)
+        self._lock = threading.Lock()
+        self._running = threading.Event()
+        self._running.set()
+        self._thread = threading.Thread(target=self._loop, name="ni-daq", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        from nidaqmx.constants import READ_ALL_AVAILABLE
+
+        setup = self.setup
+        while self._running.is_set():
+            time.sleep(NI_READ_S)
+            try:
+                data = np.asarray(self.task.read(number_of_samples_per_channel=READ_ALL_AVAILABLE, timeout=0.0),
+                                  dtype=np.float64)
+            except Exception as error:  # a lost USB link or buffer overrun: say so, keep trying
+                with self._lock:
+                    self._log.append(f"[recorder] NI DAQ read failed: {error}")
+                continue
+            if data.ndim == 1:  # one input reads as a flat list
+                data = data[None, :]
+            n = data.shape[1] if data.size else 0
+            if n == 0:
+                continue
+            t = self.clock() - np.arange(n - 1, -1, -1) / setup.rate_hz
+            columns: dict[str, Any] = {"t": t, **{c: data[k] for k, c in enumerate(BRIDGE_COLUMNS)}}
+            k = len(setup.bridges)
+            if setup.q_input:
+                columns["q"] = (data[k] - setup.q_offset_v) * (setup.q_pa_per_v or math.nan)
+                k += 1
+            if setup.temp_input:
+                columns["temp_c"] = data[k] * (setup.temp_c_per_v or math.nan) + setup.temp_offset_c
+            frame = pl.DataFrame(columns).with_columns(pl.exclude("t").cast(pl.Float32))
+            with self._lock:
+                self._frames.append(frame)
+
+    def drain(self) -> pl.DataFrame | None:
+        with self._lock:
+            frames, self._frames = self._frames, []
+        return pl.concat(frames) if frames else None
+
+    def log(self) -> list[str]:
+        with self._lock:
+            return list(self._log)
+
+    def close(self) -> None:
+        self._running.clear()
+        self._thread.join(timeout=1.0)
+        self.task.stop()
+        self.task.close()
+
+
 # ---- Opening devices from specs -------------------------------------------------------------------------------------
 
 OFF: str = "off"
 MOCK: str = "mock"
+NI: str = "NI USB-6251"  # the DAQ: the NI board, read with nidaqmx (its setup from the day's daq.json)
 
 
 class OffDevice:
@@ -635,16 +717,19 @@ class Devices:
                 print(f"closing {type(device).__name__}: {error}")
 
 
-def open_devices(stand: str, pcb: str, daq: str, clock: Clock) -> Devices:
-    """Each spec is "off", "mock" or a serial port; they mix freely (e.g. the real PCB with the stand and DAQ off). The
-    PCB and DAQ mocks share one simulated rig."""
-    if daq not in (OFF, MOCK):
-        raise NotImplementedError("the real DAQ (NI USB-6251) driver is not written yet: use mock or off")
+def open_devices(stand: str, pcb: str, daq: str, clock: Clock, daq_setup: DaqSetup | None = None) -> Devices:
+    """Each spec is "off", "mock" or a serial port (the DAQ: NI, with `daq_setup`); they mix freely (e.g. the real PCB
+    with the stand and DAQ off). The PCB and DAQ mocks share one simulated rig."""
+    if daq not in (OFF, MOCK, NI):
+        raise ValueError(f"the DAQ is {OFF!r}, {MOCK!r} or {NI!r}, not {daq!r}")
+    if daq == NI and daq_setup is None:
+        raise ValueError("the NI DAQ needs the day's setup (daq.json)")
     the_stand: Stand = (OffDevice() if stand == OFF else MockStand(clock) if stand == MOCK  # type: ignore[assignment]
                         else SerialStand(stand, clock))
     rig = MockRig(clock, the_stand if isinstance(the_stand, MockStand) else None) if MOCK in (pcb, daq) else None
     the_pcb: Pcb = (OffDevice() if pcb == OFF else MockPcb(rig) if pcb == MOCK  # type: ignore[assignment,arg-type]
                     else SerialPcb(pcb, clock))
-    the_daq: Device = OffDevice() if daq == OFF else MockDaq(rig)  # type: ignore[arg-type]
+    the_daq: Device = (OffDevice() if daq == OFF else NiDaq(daq_setup, clock) if daq == NI  # type: ignore[arg-type]
+                       else MockDaq(rig))  # type: ignore[arg-type]
     return Devices(stand=the_stand, pcb=the_pcb, daq=the_daq,
                    on={"stand": stand != OFF, "pcb": pcb != OFF, "taps": pcb != OFF, "daq": daq != OFF})

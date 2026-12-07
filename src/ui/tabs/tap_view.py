@@ -11,6 +11,7 @@ Display only: the recorder's snapshot gives the numbers, tap_field the geometry 
 """
 
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
@@ -19,7 +20,7 @@ from qtpy.QtWidgets import QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QVB
 
 from src.hw.tunnel import tap_field
 from src.hw.tunnel.recorder import Snapshot
-from src.hw.tunnel.taps import TAP_COLUMNS, tap_channels
+from src.hw.tunnel.taps import TAP_COLUMNS, TapMap
 
 COLORMAP = pg.colormap.get("CET-D1")  # diverging: suction blue, pressure red
 LOOKUP = COLORMAP.getLookupTable(nPts=256)
@@ -42,15 +43,14 @@ def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) ->
 class TapView(QWidget):
     def __init__(self, zero_taps: Callable[[], None]) -> None:
         super().__init__()
-        self.field = tap_field.build()
-        channels = tap_channels()
-        self.tap_names = {i: f"{TAP_COLUMNS[i]}  {'right' if y > 0 else 'left'}  {channels[i]}"
-                          for skin in self.field.skins for i, y in zip(skin.taps.tolist(), skin.y.tolist(), strict=True)}
-        # the planform in metres, y across and x aft. Given with every setImage: a rect set before the first image
-        # has nothing to scale and leaves the item's transform broken
-        self.rect = QRectF(self.field.y0, self.field.x0, self.field.width, self.field.height)
+        self.field: tap_field.TapField | None = None  # drawn once the day's tap map is set (set_map)
+        self.tap_names: dict[int, str] = {}
+        self.rect = QRectF()
+        self.images: list[pg.ImageItem] = []
+        self.dots: list[pg.ScatterPlotItem] = []
+        self.bar: pg.ColorBarItem | None = None
 
-        self.status = QLabel("not recording")
+        self.status = QLabel("choose the day folder: its workbook's Tap map says where each tap is")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.RichText)
         zero = QPushButton("Zero taps (wind off)")
@@ -72,8 +72,25 @@ class TapView(QWidget):
         header.addWidget(zero, alignment=Qt.AlignmentFlag.AlignTop)
 
         self.graphics = pg.GraphicsLayoutWidget()
-        self.images: list[pg.ImageItem] = []
-        self.dots: list[pg.ScatterPlotItem] = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(header)
+        layout.addWidget(self.graphics, stretch=1)
+
+    def set_map(self, tap_map: TapMap | None, problem: str = "") -> None:
+        """Draw the skins with the taps where `tap_map` (the day's) puts them; None: nothing, `problem` says why."""
+        self.graphics.clear()
+        self.images, self.dots, self.bar, self.field = [], [], None, None
+        if tap_map is None:
+            self.status.setText(f"<b style='color:#e57373'>no tap map</b>: {problem}")
+            return
+        self.field = tap_field.build(tap_map)
+        self.tap_names = {i: f"{TAP_COLUMNS[i]}  {'right' if y > 0 else 'left'}  {tap_map.channels[i]}"
+                          for skin in self.field.skins for i, y in zip(skin.taps.tolist(), skin.y.tolist(), strict=True)}
+        # the planform in metres, y across and x aft. Given with every setImage: a rect set before the first image
+        # has nothing to scale and leaves the item's transform broken
+        self.rect = QRectF(self.field.y0, self.field.x0, self.field.width, self.field.height)
+        self.status.setText(f"taps from {Path(tap_map.source).name}, tab Tap map")
         for row, skin in enumerate(self.field.skins):
             plot = self.graphics.addPlot(row=row, col=0, title=f"{skin.name} skin" +
                                          (", seen from above" if skin.name == "lower" else ""))
@@ -108,17 +125,13 @@ class TapView(QWidget):
         self.bar.setImageItem(self.images)
         self.graphics.addItem(self.bar, row=0, col=1, rowspan=2)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addLayout(header)
-        layout.addWidget(self.graphics, stretch=1)
-
     def _levels(self) -> tuple[float, float]:
         return -self.range_pa.value(), self.range_pa.value()
 
     def _set_levels(self) -> None:
         """A new range: the bar now, the contour and dots from the next frame."""
-        self.bar.setLevels(self._levels())
+        if self.bar is not None:
+            self.bar.setLevels(self._levels())
 
     def _labels(self, taps: np.ndarray, pa: np.ndarray | None, working: np.ndarray | None) -> list[str]:
         """Each tap's hover text: which tap, where it is read, which side, its value now."""
@@ -136,6 +149,8 @@ class TapView(QWidget):
             zero = "<b>zeroing ... (wind must be off)</b>"
         pressed = f"<br><b style='color:#ffb74d'>{snap.tap_pressed}</b>" if snap.tap_pressed else ""
         self.status.setText(f"{zero}<br>{snap.tap_status}{pressed}")
+        if self.field is None:
+            return
         pa, working = snap.taps_pa, snap.taps_working
         if pa is None or working is None:  # no frames lately: show the bare wing, not an old frame
             for image, dots, skin in zip(self.images, self.dots, self.field.skins, strict=True):

@@ -19,7 +19,8 @@ import polars as pl
 from src.config import CONFIG, RigParams
 from src.data.tunnel import meta, run_stream, segments, steady_points
 from src.hw.tunnel.day import DayPaths
-from src.hw.tunnel.taps import ADC_FULL_SCALE, RAW_COLUMNS, TAP_COLUMNS, tap_channels, tap_index
+from src.hw.tunnel.loadcell import BRIDGE_COLUMNS, LOAD_COLUMNS
+from src.hw.tunnel.taps import ADC_FULL_SCALE, RAW_COLUMNS, TAP_COLUMNS, day_tap_map, design_tap_map
 
 MARGIN_S: float = 2.0  # stream data kept either side of the run, to see its start and end
 STREAM_GAP_S: dict[str, float] = {"pcb": 0.1, "taps": 0.1, "daq": 0.05, "stand": 0.25}  # longer silences are reported
@@ -131,35 +132,62 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
     # --- sensor channels ---
     taps = result.streams.get("taps")
     if taps is not None:
-        check, result.dead_taps = _taps_check(taps.filter(pl.col("run") == run))
+        check, result.dead_taps = _taps_check(taps.filter(pl.col("run") == run), *_run_tap_map(paths, m))
         add(check)
         add(_zero_check(m))
     else:
         add(Check("Taps", None, "no pressure frames recorded"))
-    for name, prefix in (("daq", "f"), ("daq", "m")):
-        frame = result.streams.get(name)
-        if frame is None:
-            continue
-        columns = [c for c in frame.columns if c.startswith(prefix) and frame.schema[c].is_float()]
-        if not columns:
-            continue
-        inside = frame.filter(pl.col("run") == run).select(columns)
+    daq = result.streams.get("daq")
+    if daq is not None:
+        # the real DAQ records the bridges' volts (lc_*), the mock its loads straight away
+        columns = [c for c in (*BRIDGE_COLUMNS, *LOAD_COLUMNS) if c in daq.columns]
+        inside = daq.filter(pl.col("run") == run).select(columns)
         bad_values = [c for c in columns if inside[c].is_null().any() or inside[c].is_nan().any()]
         flat = [c for c in columns if float(inside[c].std() or 0.0) < FLAT_STD]  # type: ignore[arg-type]
-        label = "Load cell " + ("forces" if prefix == "f" else "moments")
         problems = ([f"empty or NaN: {', '.join(bad_values)}"] if bad_values else []) + \
                    ([f"flat (stuck?): {', '.join(flat)}"] if flat else [])
-        add(Check(label, not problems, "; ".join(problems) or f"{len(columns)} channels all live"))
+        add(Check("Load cell outputs", not problems, "; ".join(problems) or f"{len(columns)} outputs all live"))
+        if any(c in daq.columns for c in BRIDGE_COLUMNS):
+            add(_loadcell_check(m))
     return result
 
 
-def _taps_check(taps: pl.DataFrame) -> tuple[Check, list[int]]:
+def _loadcell_check(m: dict[str, Any]) -> Check:
+    """The run's loads could be worked out: the day's setup had the calibration and centre, and a tare was in use
+    (taken before the run; ZERO_MAX_AGE_MIN old at most, as the bridges drift too)."""
+    loadcell = m.get("loadcell") or {}
+    setup, tare = loadcell.get("setup") or {}, loadcell.get("tare")
+    missing = [what for what, ok in (("the calibration matrix", setup.get("calibration")),
+                                     ("the load cell's centre", setup.get("centre_m")), ("a tare", tare)) if not ok]
+    if missing:
+        return Check("Load cell tare", False, f"no loads: {', '.join(missing)} (daq.json, a tare run; the volts are "
+                                              "kept: work them out after)")
+    taken = datetime.fromisoformat(str(tare["time"]))
+    age_min = (datetime.fromisoformat(str(m["start_time"])) - taken).total_seconds() / 60
+    return Check("Load cell tare", 0 <= age_min <= ZERO_MAX_AGE_MIN,
+                 f"from {tare['run']}, {age_min:.0f} min before the run, over {len(tare['alpha_deg'])} alphas"
+                 + (f" (over {ZERO_MAX_AGE_MIN:g} min: tare again)" if age_min > ZERO_MAX_AGE_MIN else ""))
+
+
+def _run_tap_map(paths: DayPaths, m: dict[str, Any]) -> tuple[list[int], list[str]]:
+    """Where each tap was read in the run (its raw channel, and how it is written): the map in its meta.json, else
+    (runs recorded before it was kept) the day's, else the design master's."""
+    kept = m.get("tap_map")
+    if kept:
+        return list(kept["raw"]), list(kept["channels"])
+    try:
+        tap_map = day_tap_map(paths)
+    except (OSError, ValueError, KeyError):
+        tap_map = design_tap_map()
+    return tap_map.index.tolist(), [str(c) for c in tap_map.channels]
+
+
+def _taps_check(taps: pl.DataFrame, raw_channels: list[int], channels: list[str]) -> tuple[Check, list[int]]:
     """The 48 tap channels over the run: none off-scale or stuck, no frames lost, no CRC errors. Also returns the
     taps that read off-scale (a broken or unplugged sensor: plots leave them out)."""
     if taps.is_empty():
         return Check("Taps", False, "no pressure frames during the run"), []
-    channels = tap_channels()
-    columns = [RAW_COLUMNS[c] for c in tap_index()]
+    columns = [RAW_COLUMNS[c] for c in raw_channels]
     raw = taps.select(columns)
     off_scale = [i for i, c in enumerate(columns) if int(raw[c].abs().max() or 0) >= ADC_FULL_SCALE]  # type: ignore[arg-type]
     flat = [i for i, c in enumerate(columns) if float(raw[c].std() or 0.0) == 0.0 and i not in off_scale]  # type: ignore[arg-type]
@@ -167,7 +195,7 @@ def _taps_check(taps: pl.DataFrame) -> tuple[Check, list[int]]:
     crc = int(taps["crc_errors"].max() - taps["crc_errors"].min())  # type: ignore[operator]
 
     def names(taps: list[int]) -> str:
-        return ", ".join(f"{TAP_COLUMNS[i]} ({channels[i].board}{channels[i].adc} ch{channels[i].channel})" for i in taps)
+        return ", ".join(f"{TAP_COLUMNS[i]} ({channels[i]})" for i in taps)
 
     problems = ([f"off-scale: {names(off_scale)}"] if off_scale else []) + \
                ([f"stuck: {names(flat)}"] if flat else []) + \

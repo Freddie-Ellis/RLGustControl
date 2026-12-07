@@ -1,0 +1,257 @@
+"""The 6-axis load cell: its DAQ setup, its calibration to loads at the moment reference point, its wind-off tares,
+and the coefficients.
+
+The load cell is under the model and turns with it, so it measures in the model's (body) axes, and the model's own
+weight reads differently at every alpha. The chain, per sample (raw volts V of the six bridges, in the load cell's own
+output order Fx, Fy, Fz, Mx, My, Mz):
+
+    F_cell = C (V - V_tare(alpha))          C the 6x6 calibration matrix [N, N m per V], from the certificate;
+                                            V_tare the wind-off reading at that alpha (a tare run, interpolated)
+    F = R F_cell[0:3]                       R turns the load cell's axes into the model's (CFD axes: x aft, y right,
+    M = R F_cell[3:6] + (r_cell - r_ref) x F    z up); the moments moved from the load cell's centre to the moment
+                                            reference point CONFIG.rig.moment_ref_m
+
+then lift and drag [N], across and along the freestream at the model's alpha (the stand's plus
+DaqSetup.alpha_offset_deg) (`freestream`, no q needed), and the coefficients as the CFD defines them (`coefficients`):
+forces over q S, pitch over q S c, roll and yaw over q S b.
+
+Everything only known on the day (which input each bridge is on, C, R, the load cell's centre, the alpha offset, the q
+signal) is in <day>/daq.json (DaqSetup), written with its defaults the first time it is read, to fill in by hand. The
+raw volts are always recorded (daq stream lc_0 .. lc_5), so every number here can be redone afterwards.
+
+The tare: run the wind-off tare run through the day's alphas, then "Use as load cell tare" (Wind Tunnel Test tab):
+each of its steady points gives the volts at its alpha (`tare_from_run`). Repeat it as often as the drift asks; each is
+kept (<day>/loadcell_tares/), the latest is the one in use (<day>/loadcell_tare.json), and every run's meta.json holds
+the one it used.
+
+After the fact (`recompute`): q known only later (no q signal live), or a better tare, calibration or alpha offset.
+From a run's recorded volts and alpha, at 100 Hz (tick stream) or the DAQ's full rate (daq stream), into
+data/<run>/loads_<stream>.parquet (and .json: what it used); the recording itself is never changed.
+
+    python -m src.hw.tunnel.loadcell --day runs/windtunnel/08-12-2026 --run A1 B2 --q 450 [--stream daq] [--current]
+"""
+
+import argparse
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+import polars as pl
+from numpy.typing import NDArray
+from pydantic import BaseModel, Field
+
+from src.config import CONFIG, RigParams
+from src.data.tunnel import meta, run_stream, steady_points
+from src.hw.tunnel.day import DayPaths
+from src.ml.atomic import atomic_write_text
+
+N_BRIDGES: int = 6
+BRIDGE_COLUMNS: list[str] = [f"lc_{k}" for k in range(N_BRIDGES)]  # raw volts of each output, the load cell's order
+LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]  # model axes, about the moment reference point
+FREESTREAM_COLUMNS: list[str] = ["lift", "drag"]  # [N], across and along the freestream: no q needed
+COEFFICIENT_COLUMNS: list[str] = ["C_L", "C_D", "C_Y", "C_l", "C_m", "C_n"]  # as src/cfd/solve_report.py defines them
+MIN_Q_PA: float = 10.0  # below this q (wind off, or barely on) no coefficients: noise over nothing. 10 keeps 5 m/s (B1, ~15 Pa)
+
+
+class DaqSetup(BaseModel):
+    """The day's DAQ and load cell setup (<day>/daq.json). Defaults are placeholders to fill in on the day."""
+    device: str = Field("Dev1", description="TODO: the USB-6251's name in NI MAX")
+    bridges: list[str] = Field([f"ai{k}" for k in range(N_BRIDGES)],
+                               description="TODO: the input each load cell output is on, in its own order "
+                                           "Fx, Fy, Fz, Mx, My, Mz")
+    terminal: Literal["diff", "rse", "nrse"] = "diff"
+    range_v: float = Field(10.0, description="input range +- [V]: the amplifier's output range")
+    rate_hz: float = Field(1000.0, description="samples per second per input")
+    q_input: str | None = Field(None, description="TODO: the input the tunnel's q signal is on, if any (else q is "
+                                                  "typed per run)")
+    q_pa_per_v: float | None = Field(None, description="TODO: its scale")
+    q_offset_v: float = 0.0
+    temp_input: str | None = Field(None, description="the input a temperature signal is on, if any")
+    temp_c_per_v: float | None = None
+    temp_offset_c: float = 0.0
+    calibration: list[list[float]] | None = Field(
+        None, description="TODO: the 6x6 matrix from the certificate: load cell outputs [N, N m] = C volts")
+    axes: list[list[float]] = Field(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        description="TODO: R, the load cell's axes in the model's (x aft, y right, z up): push the model to find it")
+    centre_m: list[float] | None = Field(
+        None, description="TODO: the load cell's centre in the CFD frame [m] (x aft of the CFD origin, y right, z up)")
+    alpha_offset_deg: float = Field(0.0, description="TODO: the model's alpha minus the stand's, by inclinometer")
+
+    @property
+    def calibrated(self) -> bool:
+        """Whether loads can be worked out: the matrix and the load cell's centre are known."""
+        return self.calibration is not None and self.centre_m is not None
+
+
+def load_setup(paths: DayPaths) -> DaqSetup:
+    """The day's DaqSetup; written with its defaults first if the day has none (to fill in by hand)."""
+    if not paths.daq_file.is_file():
+        paths.root.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(paths.daq_file, DaqSetup().model_dump_json(indent=2))
+    return DaqSetup.model_validate_json(paths.daq_file.read_text())
+
+
+class Tare(BaseModel):
+    """A wind-off tare: the bridges' volts at each alpha of a tare run (sorted by alpha)."""
+    run: str
+    time: str  # when the run started
+    alpha_deg: list[float]
+    volts: list[list[float]]  # (len(alpha_deg), N_BRIDGES)
+
+    def at(self, alpha_deg: NDArray[np.float64]) -> NDArray[np.float64]:
+        """The volts (n, N_BRIDGES) at each alpha (n,), interpolated (held at the ends); the only point if the tare
+        has one. A NaN alpha (the stand off) uses the first point."""
+        volts = np.asarray(self.volts, dtype=np.float64)
+        if len(self.alpha_deg) == 1:
+            return np.broadcast_to(volts[0], (len(alpha_deg), N_BRIDGES)).copy()
+        out = np.column_stack([np.interp(alpha_deg, self.alpha_deg, volts[:, k]) for k in range(N_BRIDGES)])
+        out[np.isnan(alpha_deg)] = volts[0]
+        return out
+
+
+def load_tare(paths: DayPaths) -> Tare | None:
+    return Tare.model_validate_json(paths.loadcell_tare_file.read_text()) if paths.loadcell_tare_file.is_file() else None
+
+
+def tare_from_run(paths: DayPaths, run: str) -> Tare:
+    """A tare from a recorded wind-off run: the bridges' mean volts over each steady hold, at its alpha (points at the
+    same alpha, to 0.05 deg, averaged). Saved as the day's tare in use, and kept by time."""
+    points = steady_points(paths, run)
+    missing = [c for c in [*BRIDGE_COLUMNS, "alpha"] if c not in points.columns]
+    if points.is_empty() or missing:
+        raise ValueError(f"{run} has no steady points with the load cell's volts ({', '.join(missing) or 'no holds'})")
+    alpha = pl.when(pl.col("alpha").is_not_null()).then(pl.col("alpha")).otherwise(pl.col("alpha_target"))
+    table = (points.with_columns(alpha_key=(alpha / 0.05).round() * 0.05)
+             .group_by("alpha_key").agg(pl.col(BRIDGE_COLUMNS).mean()).sort("alpha_key")
+             .drop_nulls(BRIDGE_COLUMNS))
+    tare = Tare(run=run, time=str(meta(paths, run)["start_time"]), alpha_deg=table["alpha_key"].fill_null(0.0).to_list(),
+                volts=table.select(BRIDGE_COLUMNS).to_numpy().tolist())
+    paths.loadcell_tares_dir.mkdir(parents=True, exist_ok=True)
+    text = tare.model_dump_json(indent=1)
+    atomic_write_text(paths.loadcell_tares_dir / f"{datetime.now():%Y%m%d-%H%M%S}_{run}.json", text)
+    atomic_write_text(paths.loadcell_tare_file, text)
+    return tare
+
+
+class LoadCell:
+    """Volts -> loads at the moment reference point, in model axes (see the module docstring)."""
+
+    def __init__(self, setup: DaqSetup, tare: Tare | None, rig: RigParams = CONFIG.rig) -> None:
+        self.setup, self.tare, self.rig = setup, tare, rig
+        self._c = None if setup.calibration is None else np.asarray(setup.calibration, dtype=np.float64)
+        self._r = np.asarray(setup.axes, dtype=np.float64)
+        self._arm = None if setup.centre_m is None else (
+            np.asarray(setup.centre_m, dtype=np.float64) - np.asarray(rig.moment_ref_m, dtype=np.float64))
+
+    @property
+    def ready(self) -> str:
+        """"" when loads can be worked out, else what is missing."""
+        missing = ([] if self._c is not None else ["the calibration matrix"]) + \
+                  ([] if self._arm is not None else ["the load cell's centre"]) + \
+                  ([] if self.tare is not None else ["a wind-off tare"])
+        return "" if not missing else f"no loads yet: {', '.join(missing)} (daq.json, or a tare run)"
+
+    def model_alpha(self, stand_alpha_deg: float | None) -> float | None:
+        return None if stand_alpha_deg is None else stand_alpha_deg + self.setup.alpha_offset_deg
+
+    def loads(self, volts: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64] | None:
+        """The six loads (n, 6: Fx, Fy, Fz [N], Mx, My, Mz [N m]) from the bridges' volts (n, N_BRIDGES) at the
+        model's alpha (n,; NaN if unknown), or None if not ready."""
+        if self._c is None or self._arm is None or self.tare is None:
+            return None
+        cell = (volts - self.tare.at(alpha_deg)) @ self._c.T
+        force = cell[:, :3] @ self._r.T
+        moment = cell[:, 3:] @ self._r.T + np.cross(self._arm, force)
+        return np.hstack([force, moment])
+
+
+def freestream(loads: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64]:
+    """The loads (n, 6, model axes) at the model's alpha (n,) -> lift and drag [N] (n, 2): lift along
+    (-sin a, 0, cos a), drag along the freestream (cos a, 0, sin a), as src/cfd/solve_report.py defines them."""
+    a = np.radians(alpha_deg)
+    fx, fz = loads[:, 0], loads[:, 2]
+    return np.column_stack([fz * np.cos(a) - fx * np.sin(a), fx * np.cos(a) + fz * np.sin(a)])
+
+
+def coefficients(loads: NDArray[np.float64], q_pa: NDArray[np.float64], alpha_deg: NDArray[np.float64],
+                 rig: RigParams = CONFIG.rig) -> NDArray[np.float64]:
+    """The loads (n, 6: Fx, Fy, Fz, Mx, My, Mz in model axes about the moment reference point) at dynamic pressure q
+    (n,) and the model's alpha (n,) -> C_L, C_D, C_Y, C_l, C_m, C_n (n, 6), as src/cfd/solve_report.py and
+    src/ml/envs/wind_tunnel.py load_coefficients define them; positive roll is right wing down, yaw nose right. NaN
+    where q is below MIN_Q_PA (wind off: noise over nothing)."""
+    qs = np.where(q_pa >= MIN_Q_PA, q_pa, np.nan) * rig.area
+    lift_drag = freestream(loads, alpha_deg)
+    return np.column_stack([lift_drag[:, 0] / qs, lift_drag[:, 1] / qs, loads[:, 1] / qs,
+                            -loads[:, 3] / (qs * rig.span), loads[:, 4] / (qs * rig.mac),
+                            -loads[:, 5] / (qs * rig.span)])
+
+
+def setup_summary(setup: DaqSetup, tare: Tare | None) -> dict[str, object]:
+    """What a run's meta.json keeps of the load cell setup it was recorded with."""
+    return {"setup": json.loads(setup.model_dump_json()), "tare": None if tare is None else tare.model_dump()}
+
+
+
+def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Literal["tick", "daq"] = "tick",
+              setup: DaqSetup | None = None, tare: Tare | None = None) -> Path:
+    """A run's loads, lift, drag and coefficients again, from its recorded volts and alpha: at q_pa (None: the q it
+    recorded, per row), with `setup` and `tare` (None: the ones its meta.json says it used; failing that the day's
+    current ones). From the tick stream (100 Hz) or the daq stream (the DAQ's full rate; alpha and the recorded q
+    from the tick it falls in). Written to data/<run>/loads_<stream>.parquet with a .json of what it used; returns
+    the parquet's path."""
+    m = meta(paths, run)
+    recorded = m.get("loadcell") or {}
+    assert isinstance(recorded, dict)
+    if setup is None:
+        setup = DaqSetup.model_validate(recorded["setup"]) if recorded.get("setup") else load_setup(paths)
+    if tare is None:
+        tare = Tare.model_validate(recorded["tare"]) if recorded.get("tare") else load_tare(paths)
+    cell = LoadCell(setup, tare)
+    if cell.ready:
+        raise ValueError(f"{run}: {cell.ready}")
+    tick = run_stream(paths, run, "tick").select("t", "alpha", "alpha_target", "q", *BRIDGE_COLUMNS).collect().sort("t")
+    if stream == "tick":
+        data = tick
+    else:
+        daq = run_stream(paths, run, "daq").select("t", *BRIDGE_COLUMNS, "q").collect().sort("t")
+        data = daq.join_asof(tick.select("t", "alpha", "alpha_target", pl.col("q").alias("q_tick")), on="t",
+                             strategy="backward").with_columns(q=pl.coalesce("q", "q_tick")).drop("q_tick")
+    data = data.drop_nulls(BRIDGE_COLUMNS)
+    if data.is_empty():
+        raise ValueError(f"{run}: no load cell volts in its {stream} stream")
+    stand = pl.coalesce(pl.col("alpha"), pl.col("alpha_target").fill_nan(None))
+    data = data.with_columns(alpha_model=(stand + setup.alpha_offset_deg).cast(pl.Float64),
+                             q=pl.lit(q_pa, pl.Float64) if q_pa is not None else pl.col("q").cast(pl.Float64))
+    alpha = data["alpha_model"].fill_null(np.nan).to_numpy()
+    q = data["q"].fill_null(np.nan).to_numpy()
+    loads = cell.loads(data.select(BRIDGE_COLUMNS).to_numpy().astype(np.float64), alpha)
+    assert loads is not None
+    out = pl.DataFrame({
+        "t": data["t"], "alpha_model": data["alpha_model"], "q": data["q"],
+        **{c: loads[:, k] for k, c in enumerate(LOAD_COLUMNS)},
+        **{c: v for c, v in zip(FREESTREAM_COLUMNS, freestream(loads, alpha).T)},
+        **{c: v for c, v in zip(COEFFICIENT_COLUMNS, coefficients(loads, q, alpha).T)},
+    }).fill_nan(None)
+    path = paths.run_dir(run) / f"loads_{stream}.parquet"
+    out.write_parquet(path)
+    atomic_write_text(path.with_suffix(".json"), json.dumps({
+        "time": datetime.now().isoformat(timespec="seconds"), "stream": stream,
+        "q_pa": q_pa if q_pa is not None else "as recorded", **setup_summary(setup, tare)}, indent=1))
+    return path
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="A run's loads, lift, drag and coefficients again, after the fact.")
+    parser.add_argument("--day", type=Path, default=DayPaths().root, help="the day folder")
+    parser.add_argument("--run", required=True, nargs="+", help="the run(s), e.g. A1 B13_r2")
+    parser.add_argument("--q", type=float, default=None, help="q [Pa] (default: the q each run recorded)")
+    parser.add_argument("--stream", choices=["tick", "daq"], default="tick", help="tick (100 Hz) or daq (full rate)")
+    parser.add_argument("--current", action="store_true",
+                        help="use the day's daq.json and tare as they are now, not the ones each run recorded with")
+    args = parser.parse_args()
+    day = DayPaths(args.day)
+    for name in args.run:
+        print(recompute(day, name, args.q, args.stream, *((load_setup(day), load_tare(day)) if args.current else ())))

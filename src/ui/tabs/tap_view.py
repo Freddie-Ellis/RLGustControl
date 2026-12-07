@@ -21,10 +21,11 @@ from qtpy.QtWidgets import QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QVB
 from src.hw.tunnel import tap_field
 from src.hw.tunnel.recorder import Snapshot
 from src.hw.tunnel.taps import TAP_COLUMNS, TapMap
+from src.ui.plotting import BLANK_WING, PRESSURE_COLORMAP, PRESSURE_LOOKUP
 
-COLORMAP = pg.colormap.get("CET-D1")  # diverging: suction blue, pressure red
-LOOKUP = COLORMAP.getLookupTable(nPts=256)
-WING = (55, 55, 60)  # the planform where nothing is filled (fuselage, out of the taps' reach)
+COLORMAP = PRESSURE_COLORMAP
+LOOKUP = PRESSURE_LOOKUP
+WING = BLANK_WING  # the planform where nothing is filled (fuselage, out of the taps' reach)
 OUTLINE = pg.mkPen((200, 200, 200), width=1.5)
 SURFACE_OUTLINE = pg.mkPen((150, 150, 150), width=1, style=Qt.PenStyle.DashLine)
 NO_DATA = (90, 90, 90)

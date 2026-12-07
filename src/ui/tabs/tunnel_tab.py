@@ -48,15 +48,16 @@ from qtpy.QtWidgets import (
 
 from src.config import CONFIG
 from src.data.tunnel import meta
-from src.hw.tunnel import schedule
+from src.hw.tunnel import schedule, wing_model
 from src.hw.tunnel.day import DAYS_DIR, DayPaths
 from src.hw.tunnel.devices import MOCK, NI, OFF, serial_ports
 from src.hw.tunnel.loadcell import ABORT_FRACTION, LOAD_COLUMNS, tare_from_run
 from src.hw.tunnel.taps import day_tap_map
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
-from src.ui.plotting import series_pen
+from src.ui.plotting import corner_legend, series_pen
 from src.ui.tabs.tap_view import TapView
+from src.ui.tabs.wing_view3d import WingView3D
 
 POLL_MS = 100
 GOOD, BAD, WARN, IDLE = "#4caf50", "#e57373", "#ffb74d", "#9e9e9e"
@@ -219,9 +220,9 @@ class TunnelTab(QWidget):
         self.alpha_curve = self.p_alpha.plot(pen=series_pen(0, 2), name="measured")
         self.alpha_target_curve = self.p_alpha.plot(pen=series_pen(0, 1, dashed=True), name="target")
         names = CONFIG.rig.surface_names
+        self.p_cmd.legend.setColumnCount(2)  # twelve surfaces: two short columns of six (set before they are added)
         self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k].replace("_flap", ""))  # short: it fits
                            for k in range(CONFIG.rig.n_surfaces)]
-        self.p_cmd.legend.setColumnCount(3)  # twelve surfaces: four short rows that fit the plot's width
         # model axes about the moment reference point; lift and drag across and along the freestream (dashed)
         self.load_curves = {
             **{c: self.p_force.plot(pen=series_pen(k), name=c) for k, c in enumerate(("fx", "fy", "fz"))},
@@ -247,8 +248,14 @@ class TunnelTab(QWidget):
 
         self.tap_view = TapView(zero_taps=lambda: self._call(lambda r: r.zero_taps()))
         live = QSplitter(Qt.Orientation.Horizontal)
+        self.wing = WingView3D()  # the surfaces in 3D, as commanded (the lines are in the plots)
+        self.wing.set_model(wing_model.build())
+        views = QSplitter(Qt.Orientation.Vertical)
+        views.addWidget(self.wing)
+        views.addWidget(self.tap_view)
+        views.setSizes([300, 500])
         live.addWidget(self.plots)
-        live.addWidget(self.tap_view)
+        live.addWidget(views)
         live.setSizes([450, 700])
 
         right = QSplitter(Qt.Orientation.Vertical)
@@ -279,7 +286,7 @@ class TunnelTab(QWidget):
         plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" rescaling of a flat trace
         plot.showGrid(x=True, y=True, alpha=0.3)
         plot.setMouseEnabled(x=False, y=True)  # time always follows the last PLOT_WINDOW_S
-        plot.addLegend(offset=(40, 2), labelTextSize="8pt", colCount=6, brush=(0, 0, 0, 170), horSpacing=12)  # a row
+        corner_legend(plot)
         if row < 4:  # the times once, under the bottom plot: the others keep their height for data
             plot.getAxis("bottom").setStyle(showValues=False)
             plot.getAxis("bottom").setHeight(4)
@@ -493,6 +500,7 @@ class TunnelTab(QWidget):
         self._show_devices(snap)
         self._show_plots(snap)
         self.tap_view.show_snapshot(snap)
+        self.wing.show_angles(snap.cmd)
         if snap.messages != self._shown_messages:
             new = snap.messages[len(self._shown_messages):] if snap.messages[:len(self._shown_messages)] == \
                 self._shown_messages else snap.messages

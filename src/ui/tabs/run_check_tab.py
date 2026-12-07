@@ -57,7 +57,7 @@ from src.data.tunnel import DayTimeline, day_items, day_stream, day_timeline, pa
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
-from src.ui.plotting import series_pen
+from src.ui.plotting import corner_legend, series_pen
 from src.ui.tabs.run_taps_view import RunTapsView
 from src.ui.tabs.tap_view import TapView
 
@@ -80,9 +80,7 @@ WHOLE_DAY = "(whole day)"
 DAY_LOAD_MS = 300  # the whole day: a stretch is loaded once a zoom or pan of the plots has stopped this long
 DAY_STREAMS = ("tick", "pcb")  # the loads are in the tick rows (the daq stream holds the raw volts)
 RUN_AXIS = "time from the run's start [s]"
-PANEL_MIN_PX = 140  # each Run page plot at least this tall (the page scrolls): small plots hide their legends
-LEGEND_COLUMNS = 6  # legends run across the top of each plot, this many entries to a row
-LEGEND_BRUSH = (0, 0, 0, 170)  # a dark backing, so a legend reads over the traces
+PANEL_MIN_PX = 140  # each Run page plot at least this tall (the page scrolls): small plots are hard to read
 
 
 class ClockAxis(pg.AxisItem):
@@ -162,8 +160,7 @@ class RunCheckTab(QWidget):
             plot.setLabel("left", title)
             plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" over the label of a small trace
             plot.showGrid(x=True, y=True, alpha=0.3)
-            plot.addLegend(offset=(40, 2), labelTextSize="8pt", colCount=LEGEND_COLUMNS, brush=LEGEND_BRUSH,
-                           horSpacing=12)
+            corner_legend(plot)
             # Draw about one point per pixel, not every sample: drawing long curves holds Python's lock, and the
             # recorder's 100 Hz tick (another thread of this process) waited up to 2 s behind it (6 Dec 2026)
             plot.setDownsampling(auto=True, mode="peak")
@@ -172,6 +169,8 @@ class RunCheckTab(QWidget):
                 plot.setXLink(self.panels[0])
             self.panels.append(plot)
         self.panels[0].sigXRangeChanged.connect(self._panels_moved)
+        for plot in self.panels[1:3]:  # up to twelve surfaces or servos: two short columns of six
+            plot.legend.setColumnCount(2)
         self.plots.setMinimumHeight(PANEL_MIN_PX * len(titles))
         run_page = QScrollArea()
         run_page.setWidgetResizable(True)
@@ -456,7 +455,7 @@ class RunCheckTab(QWidget):
             for k in range(CONFIG.rig.n_surfaces):
                 values = tick[f"cmd_{k:02d}"].to_numpy()
                 if np.nanmax(np.abs(values)) > 0:  # only surfaces that moved, so the legend stays readable
-                    cmd.plot(x, values, pen=series_pen(k), name=names[k])
+                    cmd.plot(x, values, pen=series_pen(k), name=names[k].replace("_flap", ""))
             late.plot(x, tick["late_ms"].to_numpy(), pen=series_pen(6))
             self._draw_loads(tick, forces, moments)
             present = [c for c in COEFFICIENTS if c in tick.columns and tick[c].is_not_null().any()]

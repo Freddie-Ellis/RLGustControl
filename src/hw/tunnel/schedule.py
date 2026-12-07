@@ -34,7 +34,7 @@ import torch
 from src.config import CONFIG
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.plan import load_run_matrix
-from src.ml.taps.latin_hyper import ANGLE_RESOLUTION_DEG, SPLITTER_MIN_OPEN_DEG, actuator_input
+from src.ml.taps.latin_hyper import ANGLE_RESOLUTION_DEG, SPLITTER_MIN_OPEN_DEG
 
 N_SURFACES: int = CONFIG.rig.n_surfaces
 SURFACE_COLUMNS: list[str] = [f"deg_{k:02d}" for k in range(N_SURFACES)]
@@ -73,13 +73,6 @@ def travel() -> tuple[list[float], list[float]]:
     """Each surface's (min, max) in degrees, as CONFIG.rig sets them (splitters 0 .. their maximum)."""
     rig = CONFIG.rig
     return rig.min_deg.tolist(), rig.max_deg.tolist()
-
-
-def cfd_limits() -> tuple[list[float], list[float]]:
-    """Each surface's range in the CFD design (src/ml/taps/latin_hyper.py), inside the rig travel: random and LHS
-    points stay where the CFD has data."""
-    inputs = [actuator_input(k) for k in range(N_SURFACES)]
-    return [i.lower for i in inputs], [i.upper for i in inputs]
 
 
 def clamp(deg: list[float]) -> tuple[float, ...]:
@@ -147,8 +140,10 @@ def _generator(plan_id: str) -> torch.Generator:
 
 
 def _from_unit(u: torch.Tensor) -> torch.Tensor:
-    """Unit-cube samples (n, N_SURFACES) -> deflections within the CFD limits, splitters closed or open >= 20 deg."""
-    lower, upper = (torch.tensor(v) for v in cfd_limits())
+    """Unit-cube samples (n, N_SURFACES) -> deflections over each surface's whole travel on the rig (CONFIG.rig, not
+    the CFD's narrower design range: the data can be cut down to the CFD's range afterwards, but not widened);
+    splitters closed or open >= 20 deg."""
+    lower, upper = (torch.tensor(v) for v in travel())
     deg = lower + u * (upper - lower)
     for k in CONFIG.rig.splitter_surfaces:
         open_u = (u[:, k] - SPLITTER_CLOSED_FRACTION) / (1 - SPLITTER_CLOSED_FRACTION)
@@ -158,7 +153,7 @@ def _from_unit(u: torch.Tensor) -> torch.Tensor:
 
 
 def latin_hypercube(n: int, plan_id: str) -> list[tuple[float, ...]]:
-    """n points, every surface's range split into n strata with one point in each (CFD limits)."""
+    """n points, every surface's range split into n strata with one point in each (the rig's whole travel)."""
     g = _generator(plan_id)
     strata = torch.stack([torch.randperm(n, generator=g) for _ in range(N_SURFACES)], dim=1)
     u = (strata + torch.rand(n, N_SURFACES, generator=g, dtype=torch.float64)) / n
@@ -166,7 +161,8 @@ def latin_hypercube(n: int, plan_id: str) -> list[tuple[float, ...]]:
 
 
 def random_points(duration_s: float, plan_id: str) -> list[tuple[float, ...]]:
-    """Independent random points (CFD limits) until moving between them and waiting at each fills `duration_s`."""
+    """Independent random points (the rig's whole travel) until moving between them and waiting at each fills
+    `duration_s`."""
     g = _generator(plan_id)
     points: list[tuple[float, ...]] = []
     here, elapsed = neutral(), 0.0

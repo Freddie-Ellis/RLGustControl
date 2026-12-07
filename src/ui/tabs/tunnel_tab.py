@@ -60,6 +60,7 @@ from src.ui.tabs.tap_view import TapView
 from src.ui.tabs.wing_view3d import WingView3D
 
 POLL_MS = 100
+PLOT_EVERY = 2  # the live plots are redrawn every this many polls (5 Hz): 30 s of moving lines look the same
 GOOD, BAD, WARN, IDLE = "#4caf50", "#e57373", "#ffb74d", "#9e9e9e"
 STEADY_BRUSH = (80, 200, 120, 60)
 TABLE_COLUMNS = ("Run", "Priority", "Test", "Speed", "Alpha", "Points", "~min", "Recorded")
@@ -232,6 +233,8 @@ class TunnelTab(QWidget):
         }
         self.limit_lines: list[pg.InfiniteLine] = []  # the load cell's rating (red dashed) and the abort level (dotted)
         self.drawn_rating: list[float] | None = None
+        self.titles: dict[int, tuple[str, tuple[int, int, int]]] = {}  # each load plot's title as shown
+        self.polls = 0
         self.taps_curve = self.p_taps.plot(pen=pg.mkPen((120, 170, 230, 90)), name="mean tap")
         self.taps_rolling_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap, 0.5 s rolling")
         self.q_curve = self.p_taps.plot(pen=series_pen(7, 2), name="q")
@@ -284,12 +287,14 @@ class TunnelTab(QWidget):
         plot = self.plots.addPlot(row=row, col=0)
         plot.setLabel("left", label)
         plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" rescaling of a flat trace
-        plot.showGrid(x=True, y=True, alpha=0.3)
         plot.setMouseEnabled(x=False, y=True)  # time always follows the last PLOT_WINDOW_S
         corner_legend(plot)
-        if row < 4:  # the times once, under the bottom plot: the others keep their height for data
-            plot.getAxis("bottom").setStyle(showValues=False)
-            plot.getAxis("bottom").setHeight(4)
+        # About one point per pixel, not all PLOT_WINDOW_S x 100 Hz of them: the same picture, a fraction of the
+        # drawing (the live plots redraw 10 times a second, beside the recorder)
+        plot.setDownsampling(auto=True, mode="peak")
+        plot.setClipToView(True)
+        if row < 4:  # the times once, under the bottom plot: the others keep their height for data, and the hidden
+            plot.hideAxis("bottom")  # axes are not drawn at all (redrawing them was a third of the plots' cost)
         if row:
             plot.setXLink(self.p_alpha)
         return plot
@@ -498,7 +503,9 @@ class TunnelTab(QWidget):
                                               f"late ticks {snap.late_ticks}"))
         self._show_state(snap)
         self._show_devices(snap)
-        self._show_plots(snap)
+        self.polls += 1
+        if self.polls % PLOT_EVERY == 0:  # the plots less often than the numbers: they cost most to draw
+            self._show_plots(snap)
         self.tap_view.show_snapshot(snap)
         self.wing.show_angles(snap.cmd)
         if snap.messages != self._shown_messages:
@@ -560,15 +567,16 @@ class TunnelTab(QWidget):
             self.drawn_rating = snap.load_rating
         for plot, columns in ((self.p_force, LOAD_COLUMNS[:3]), (self.p_moment, LOAD_COLUMNS[3:])):
             if snap.load_rating is None:
-                plot.setTitle("load cell rating: TODO in daq.json", size="8pt", color=(150, 150, 150))
-                continue
-            use = {c: snap.load_use[c] for c in columns if c in snap.load_use}
-            if not use:
-                plot.setTitle("")
-                continue
-            worst = max(use, key=lambda c: use[c])
-            colour = (230, 60, 60) if use[worst] >= ABORT_FRACTION else (200, 200, 200)
-            plot.setTitle(f"{worst} {100 * use[worst]:.0f} % of rating", size="8pt", color=colour)
+                title = ("load cell rating: TODO in daq.json", (150, 150, 150))
+            else:
+                use = {c: snap.load_use[c] for c in columns if c in snap.load_use}
+                worst = max(use, key=lambda c: use[c]) if use else ""
+                title = ("", (200, 200, 200)) if not use else (
+                    f"{worst} {100 * use[worst]:.0f} % of rating",
+                    (230, 60, 60) if use[worst] >= ABORT_FRACTION else (200, 200, 200))
+            if self.titles.get(id(plot)) != title:  # set only on a change: a new title re-lays out every plot
+                self.titles[id(plot)] = title
+                plot.setTitle(title[0], size="8pt", color=title[1])
 
     def _show_plots(self, snap: Snapshot) -> None:
         self._show_load_limits(snap)

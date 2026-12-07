@@ -106,15 +106,16 @@ def tap_positions() -> dict[str, dict[str, str]]:
 
 
 TAP_POSITIONS = tap_positions()
-# ADC channels (8 * adc + channel) read off-scale on 6 Dec 2026, wind off: a broken or unplugged sensor
-OFF_SCALE_CHANNELS: frozenset[int] = frozenset({8 * 5 + 5, 8 * 7 + 2})
+# ADC channels (8 * adc + channel) of the two broken transducers, plugged as the tap map says (7 Dec 2026: off-scale
+# in every recording; on 6 Dec the boards were plugged the other way round, so they showed on Board B)
+OFF_SCALE_CHANNELS: frozenset[int] = frozenset({8 * 1 + 5, 8 * 3 + 2})
 
 
 def adc_channel(tap: int) -> str:
     where = day_tap_map(DayPaths()).channels[tap]  # the day workbook's Tap map
     adc, c = divmod(where.raw, 8)
     return (f"Board {where.board} ADC {where.adc} channel {c} = taps adc{adc}_ch{c}"
-            + (". OFF-SCALE on 6 Dec 2026 (-39 mV, wind off): sensor broken or unplugged" if where.raw in
+            + (". OFF-SCALE (7 Dec 2026, every recording): transducer broken" if where.raw in
                OFF_SCALE_CHANNELS else "")
             + ("" if where.confirmed else ". TODO: provisional in the tap map (Tap map.xlsx) until checked by "
                                           "pressing the tap"))

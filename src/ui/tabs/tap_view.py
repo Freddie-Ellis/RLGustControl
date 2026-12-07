@@ -3,7 +3,8 @@
 The upper and lower skins seen from above (nose up, right wing on the right), over the wing's outline with its
 control surfaces drawn in. Each tap is a dot coloured by its pressure; hover one for its number, where it is read
 (board, ADC, channel) and its value, which is also how the tap -> channel table is checked (press a tap, see which
-dot moves). A tap whose sensor reads off-scale is left out of the fill and drawn as a hollow grey ring. The colour
+dot moves). A tap whose sensor reads off-scale (broken) is left out of the fill and drawn as a black X; its raw
+channel is still recorded. The colour
 scale is fixed, +-the range in the box beside Zero (tap_field.COLOUR_RANGE_PA to start): pressures beyond it show at
 the end colour.
 
@@ -30,6 +31,9 @@ OUTLINE = pg.mkPen((200, 200, 200), width=1.5)
 SURFACE_OUTLINE = pg.mkPen((150, 150, 150), width=1, style=Qt.PenStyle.DashLine)
 NO_DATA = (90, 90, 90)
 DOT_SIZE = 10
+BROKEN_BRUSH = pg.mkBrush("k")  # a tap whose sensor reads off-scale: a black X edged white, larger than a dot
+BROKEN_PEN = pg.mkPen("w", width=1)
+BROKEN_SIZE = 16
 
 
 def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) -> pg.ImageItem:
@@ -51,6 +55,7 @@ class TapView(QWidget):
         self.images: list[pg.ImageItem] = []
         self.dots: list[pg.ScatterPlotItem] = []
         self.bar: pg.ColorBarItem | None = None
+        self.marked: list[list[bool] | None] = []  # each skin's working taps as drawn (symbols changed only on change)
 
         self.status = QLabel("choose the day folder: its workbook's Tap map says where each tap is")
         self.status.setWordWrap(True)
@@ -83,7 +88,7 @@ class TapView(QWidget):
     def set_map(self, tap_map: TapMap | None, problem: str = "") -> None:
         """Draw the skins with the taps where `tap_map` (the day's) puts them; None: nothing, `problem` says why."""
         self.graphics.clear()
-        self.images, self.dots, self.bar, self.field = [], [], None, None
+        self.images, self.dots, self.bar, self.field, self.marked = [], [], None, None, []
         if tap_map is None:
             self.status.setText(f"<b style='color:#e57373'>no tap map</b>: {problem}")
             return
@@ -124,6 +129,7 @@ class TapView(QWidget):
                           yRange=(self.field.x0, self.field.x0 + self.field.height), padding=0.01)
             self.images.append(image)
             self.dots.append(dots)
+            self.marked.append(None)
         self.bar = pg.ColorBarItem(values=self._levels(), colorMap=COLORMAP, interactive=False, label="pressure [Pa]")
         self.bar.setImageItem(self.images)
         self.graphics.addItem(self.bar, row=0, col=1, rowspan=2)
@@ -168,11 +174,15 @@ class TapView(QWidget):
                 dots.data["data"] = self._labels(skin.taps, None, None)
             return
         levels = self._levels()
-        for image, dots, skin, values in zip(self.images, self.dots, self.field.skins,
-                                             self.field.images(pa, working), strict=True):
+        for k, (image, dots, skin, values) in enumerate(zip(self.images, self.dots, self.field.skins,
+                                                            self.field.images(pa, working), strict=True)):
             image.setImage(values, levels=levels, autoLevels=False, rect=self.rect)
             shade = np.clip((pa[skin.taps] - levels[0]) / (levels[1] - levels[0]) * 255, 0, 255).astype(int)
             ok = working[skin.taps]
-            dots.setBrush([pg.mkBrush(*LOOKUP[s]) if w else pg.mkBrush(None) for s, w in zip(shade, ok, strict=True)])
-            dots.setPen([pg.mkPen("k") if w else pg.mkPen(NO_DATA, width=2) for w in ok])
+            dots.setBrush([pg.mkBrush(*LOOKUP[s]) if w else BROKEN_BRUSH for s, w in zip(shade, ok, strict=True)])
+            if self.marked[k] != ok.tolist():  # a tap broke or came back: circle <-> X
+                self.marked[k] = ok.tolist()
+                dots.setSymbol(["o" if w else "x" for w in ok])
+                dots.setPen([pg.mkPen("k") if w else BROKEN_PEN for w in ok])
+                dots.setSize([DOT_SIZE if w else BROKEN_SIZE for w in ok])
             dots.data["data"] = self._labels(skin.taps, pa, working)

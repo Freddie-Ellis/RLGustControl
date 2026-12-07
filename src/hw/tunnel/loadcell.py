@@ -52,6 +52,7 @@ BRIDGE_COLUMNS: list[str] = [f"lc_{k}" for k in range(N_BRIDGES)]  # raw volts o
 LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]  # model axes, about the moment reference point
 FREESTREAM_COLUMNS: list[str] = ["lift", "drag"]  # [N], across and along the freestream: no q needed
 COEFFICIENT_COLUMNS: list[str] = ["C_L", "C_D", "C_Y", "C_l", "C_m", "C_n"]  # as src/cfd/solve_report.py defines them
+ABORT_FRACTION: float = 0.8  # the Safety tab: abort above 80 % of the load cell's rating on any axis
 MIN_Q_PA: float = 10.0  # below this q (wind off, or barely on) no coefficients: noise over nothing. 10 keeps 5 m/s (B1, ~15 Pa)
 
 
@@ -79,6 +80,9 @@ class DaqSetup(BaseModel):
     centre_m: list[float] | None = Field(
         None, description="TODO: the load cell's centre in the CFD frame [m] (x aft of the CFD origin, y right, z up)")
     alpha_offset_deg: float = Field(0.0, description="TODO: the model's alpha minus the stand's, by inclinometer")
+    rating: list[float] | None = Field(
+        None, description="TODO: the load cell's rated range of each output, Fx, Fy, Fz [N], Mx, My, Mz [N m], from its "
+                          "datasheet: the live plots draw it and the abort level (ABORT_FRACTION of it)")
 
     @property
     def calibrated(self) -> bool:
@@ -91,7 +95,19 @@ def load_setup(paths: DayPaths) -> DaqSetup:
     if not paths.daq_file.is_file():
         paths.root.mkdir(parents=True, exist_ok=True)
         atomic_write_text(paths.daq_file, DaqSetup().model_dump_json(indent=2))
-    return DaqSetup.model_validate_json(paths.daq_file.read_text())
+    return read_setup(paths)
+
+
+def read_setup(paths: DayPaths) -> DaqSetup:
+    """The day's DaqSetup, or the defaults if the day has none (nothing written)."""
+    return DaqSetup.model_validate_json(paths.daq_file.read_text()) if paths.daq_file.is_file() else DaqSetup()
+
+
+def rating_use(loads: NDArray[np.float64], rating: list[float]) -> NDArray[np.float64]:
+    """Each load (6: Fx .. Mz) as a fraction of its rating; NaN where the load is unknown.
+    The loads here are in model axes about the moment reference point, the rating is about the load cell's own axes
+    and centre: close while the axes line up and the reference point is near the load cell's centre."""
+    return np.abs(loads) / np.asarray(rating, dtype=np.float64)
 
 
 class Tare(BaseModel):

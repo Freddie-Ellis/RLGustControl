@@ -51,7 +51,7 @@ from src.data.tunnel import meta
 from src.hw.tunnel import schedule
 from src.hw.tunnel.day import DAYS_DIR, DayPaths
 from src.hw.tunnel.devices import MOCK, NI, OFF, serial_ports
-from src.hw.tunnel.loadcell import tare_from_run
+from src.hw.tunnel.loadcell import ABORT_FRACTION, LOAD_COLUMNS, tare_from_run
 from src.hw.tunnel.taps import day_tap_map
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
@@ -219,7 +219,9 @@ class TunnelTab(QWidget):
         self.alpha_curve = self.p_alpha.plot(pen=series_pen(0, 2), name="measured")
         self.alpha_target_curve = self.p_alpha.plot(pen=series_pen(0, 1, dashed=True), name="target")
         names = CONFIG.rig.surface_names
-        self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k]) for k in range(CONFIG.rig.n_surfaces)]
+        self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k].replace("_flap", ""))  # short: it fits
+                           for k in range(CONFIG.rig.n_surfaces)]
+        self.p_cmd.legend.setColumnCount(3)  # twelve surfaces: four short rows that fit the plot's width
         # model axes about the moment reference point; lift and drag across and along the freestream (dashed)
         self.load_curves = {
             **{c: self.p_force.plot(pen=series_pen(k), name=c) for k, c in enumerate(("fx", "fy", "fz"))},
@@ -227,6 +229,8 @@ class TunnelTab(QWidget):
             "drag": self.p_force.plot(pen=series_pen(8, 2, dashed=True), name="drag"),
             **{c: self.p_moment.plot(pen=series_pen(k), name=c) for k, c in enumerate(("mx", "my", "mz"))},
         }
+        self.limit_lines: list[pg.InfiniteLine] = []  # the load cell's rating (red dashed) and the abort level (dotted)
+        self.drawn_rating: list[float] | None = None
         self.taps_curve = self.p_taps.plot(pen=pg.mkPen((120, 170, 230, 90)), name="mean tap")
         self.taps_rolling_curve = self.p_taps.plot(pen=series_pen(5, 2), name="mean tap, 0.5 s rolling")
         self.q_curve = self.p_taps.plot(pen=series_pen(7, 2), name="q")
@@ -275,7 +279,10 @@ class TunnelTab(QWidget):
         plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" rescaling of a flat trace
         plot.showGrid(x=True, y=True, alpha=0.3)
         plot.setMouseEnabled(x=False, y=True)  # time always follows the last PLOT_WINDOW_S
-        plot.addLegend(offset=(5, 5), labelTextSize="7pt")
+        plot.addLegend(offset=(40, 2), labelTextSize="8pt", colCount=6, brush=(0, 0, 0, 170), horSpacing=12)  # a row
+        if row < 4:  # the times once, under the bottom plot: the others keep their height for data
+            plot.getAxis("bottom").setStyle(showValues=False)
+            plot.getAxis("bottom").setHeight(4)
         if row:
             plot.setXLink(self.p_alpha)
         return plot
@@ -509,8 +516,9 @@ class TunnelTab(QWidget):
         left = "" if math.isnan(snap.phase_left_s) else f", {snap.phase_left_s:.1f} s left"
         pause = f"<br><span style='color:{BAD}'><b>PAUSED</b>: {snap.pause_reason}</span>" if snap.paused else ""
         operator = "<br><b>Operator hold: press Next when ready</b>" if snap.phase == "operator" else ""
+        run_left = "" if math.isnan(snap.run_left_s) else             f"   ~{int(snap.run_left_s // 60)}:{int(snap.run_left_s % 60):02d} left in the run"
         self.state_label.setText(
-            f"<b>{snap.run}</b> segment {snap.segment + 1}/{snap.n_segments}: {snap.label}<br>"
+            f"<b>{snap.run}</b> segment {snap.segment + 1}/{snap.n_segments}: {snap.label}{run_left}<br>"
             f"<span style='color:{colour}'><b>{snap.phase}</b></span>{left}{pause}{operator}<br>"
             f"alpha target {snap.alpha_target:.2f}°, stand {stand_text}")
 
@@ -524,7 +532,38 @@ class TunnelTab(QWidget):
         loadcell = f"<br>load cell: {snap.loadcell_status}" if snap.loadcell_status else ""
         self.devices_label.setText("   ".join(parts) + q + loadcell)
 
+    def _show_load_limits(self, snap: Snapshot) -> None:
+        """Red dashed lines at each load's rating, dotted at the abort level, drawn when the rating changes; the axes
+        still scale to the loads (the lines show once a load nears them). Each plot's title: its worst load's share."""
+        if snap.load_rating != self.drawn_rating:
+            for line in self.limit_lines:
+                line.getViewBox().removeItem(line)
+            self.limit_lines = []
+            for k, (column, rating) in enumerate(zip(LOAD_COLUMNS, snap.load_rating or [], strict=False)):
+                plot = self.p_force if k < 3 else self.p_moment
+                for level, style, label in ((rating, Qt.PenStyle.DashLine, f"{column} rating"),
+                                            (ABORT_FRACTION * rating, Qt.PenStyle.DotLine, f"{column} abort")):
+                    for sign in (1, -1):
+                        line = pg.InfiniteLine(pos=sign * level, angle=0, label=label if sign > 0 else None,
+                                               pen=pg.mkPen((230, 60, 60), width=1.5, style=style),
+                                               labelOpts={"position": 0.4, "color": (230, 60, 60)})
+                        plot.addItem(line, ignoreBounds=True)
+                        self.limit_lines.append(line)
+            self.drawn_rating = snap.load_rating
+        for plot, columns in ((self.p_force, LOAD_COLUMNS[:3]), (self.p_moment, LOAD_COLUMNS[3:])):
+            if snap.load_rating is None:
+                plot.setTitle("load cell rating: TODO in daq.json", size="8pt", color=(150, 150, 150))
+                continue
+            use = {c: snap.load_use[c] for c in columns if c in snap.load_use}
+            if not use:
+                plot.setTitle("")
+                continue
+            worst = max(use, key=lambda c: use[c])
+            colour = (230, 60, 60) if use[worst] >= ABORT_FRACTION else (200, 200, 200)
+            plot.setTitle(f"{worst} {100 * use[worst]:.0f} % of rating", size="8pt", color=colour)
+
     def _show_plots(self, snap: Snapshot) -> None:
+        self._show_load_limits(snap)
         p = snap.plot
         if len(p["t"]) < 2:
             return

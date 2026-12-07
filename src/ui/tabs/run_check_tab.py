@@ -14,8 +14,10 @@ with its reason, and the recorder's events (zeros, errors, ...); click one to lo
 day: a strip of the whole day (the median tap) with each run a labelled block, its pauses orange; the plots below load
 the stretch the band picks from every session that recorded it.
 
-Either way, drag the band on the strip, or its edges, to pick the stretch the plots below show (zooming a plot moves
-the band). Scroll on the strip to zoom it (a busy stretch of the day, to read its run labels). Below, two pages: Run (alpha and its target; the surface commands; the pulses the PCB really output; the
+Either way, drag the band on the strip, or its edges, to pick the stretch the plots below show: they follow it when
+it is let go, not while it moves (zooming a plot moves the band). Double click the strip to go back to the whole run
+or day. Scroll on the strip to zoom it (a busy stretch of the day, to read its run labels). Below, two pages: Run
+(alpha and its target; the surface commands; the pulses the PCB really output; the
 load cell's forces (with lift and drag) and its moments, on axes of their own (tared, in model axes about the moment
 reference point); the coefficients; the median tap; the control
 tick's lateness) and Taps (every tap on its own, run_taps_view.py). A plot with
@@ -41,6 +43,7 @@ from qtpy.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -50,12 +53,13 @@ from qtpy.QtWidgets import (
 )
 
 from src.config import CONFIG
-from src.data.tunnel import DayTimeline, day_items, day_stream, day_timeline, paused_spans, tap_median
+from src.data.tunnel import DayTimeline, day_items, day_stream, day_timeline, paused_spans, tap_means, tap_median
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
 from src.ui.plotting import series_pen
 from src.ui.tabs.run_taps_view import RunTapsView
+from src.ui.tabs.tap_view import TapView
 
 GOOD, BAD, NA, WARN = "#4caf50", "#e57373", "#9e9e9e", "#ffb74d"
 HOLD_BRUSH = (80, 200, 120, 45)
@@ -73,9 +77,12 @@ COEFFICIENTS = ("C_L", "C_D", "C_m", "C_l", "C_Y", "C_n")
 LOOK_MARGIN_S = 1.0  # a steady point or run clicked: shown from this before it to this after it
 EVENT_MARGIN_S = 30.0  # an event clicked: shown this either side
 WHOLE_DAY = "(whole day)"
-DAY_LOAD_MS = 300  # the whole day: a stretch is loaded once the band has stopped moving this long
+DAY_LOAD_MS = 300  # the whole day: a stretch is loaded once a zoom or pan of the plots has stopped this long
 DAY_STREAMS = ("tick", "pcb")  # the loads are in the tick rows (the daq stream holds the raw volts)
 RUN_AXIS = "time from the run's start [s]"
+PANEL_MIN_PX = 140  # each Run page plot at least this tall (the page scrolls): small plots hide their legends
+LEGEND_COLUMNS = 6  # legends run across the top of each plot, this many entries to a row
+LEGEND_BRUSH = (0, 0, 0, 170)  # a dark backing, so a legend reads over the traces
 
 
 class ClockAxis(pg.AxisItem):
@@ -133,8 +140,16 @@ class RunCheckTab(QWidget):
         head_layout.setContentsMargins(0, 0, 0, 0)
         head_layout.addWidget(self.summary)
         head_layout.addWidget(self.checks)
+        # below: the steady points of a run, and the taps' mean pressures over the band (the whole day opens on these)
+        self.pressures = TapView(zero_taps=None)
+        self._map_source: tuple[Path, float] | None = None  # the workbook the pressures' tap map came from, and when
+        self._tick: pl.DataFrame | None = None  # the tick rows drawn now (x column), for the pressures over the band
+        self._dead: frozenset[int] = frozenset()
+        self.lower = QTabWidget()
+        self.lower.addTab(self.steady, "Steady points")
+        self.lower.addTab(self.pressures, "Pressures")
         left.addWidget(head)
-        left.addWidget(self.steady)
+        left.addWidget(self.lower)
         left.setSizes([420, 380])
 
         self.plots = pg.GraphicsLayoutWidget()
@@ -147,7 +162,8 @@ class RunCheckTab(QWidget):
             plot.setLabel("left", title)
             plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" over the label of a small trace
             plot.showGrid(x=True, y=True, alpha=0.3)
-            plot.addLegend(offset=(5, 5), labelTextSize="7pt")
+            plot.addLegend(offset=(40, 2), labelTextSize="8pt", colCount=LEGEND_COLUMNS, brush=LEGEND_BRUSH,
+                           horSpacing=12)
             # Draw about one point per pixel, not every sample: drawing long curves holds Python's lock, and the
             # recorder's 100 Hz tick (another thread of this process) waited up to 2 s behind it (6 Dec 2026)
             plot.setDownsampling(auto=True, mode="peak")
@@ -156,6 +172,10 @@ class RunCheckTab(QWidget):
                 plot.setXLink(self.panels[0])
             self.panels.append(plot)
         self.panels[0].sigXRangeChanged.connect(self._panels_moved)
+        self.plots.setMinimumHeight(PANEL_MIN_PX * len(titles))
+        run_page = QScrollArea()
+        run_page.setWidgetResizable(True)
+        run_page.setWidget(self.plots)
 
         self.overview = pg.PlotWidget()
         self.overview.setFixedHeight(130)
@@ -168,15 +188,19 @@ class RunCheckTab(QWidget):
             lambda *_: self._place_labels(self.overview.getPlotItem()))
         self.band = pg.LinearRegionItem((0.0, 1.0), brush=BAND_BRUSH)
         self.band.setZValue(10)
-        self.band.sigRegionChanged.connect(self._band_moved)
-        self.band.sigRegionChangeFinished.connect(self._band_settled)
-        self._day_timer = QTimer(self)  # the whole day: load the band's stretch once it stops moving
+        # the plots follow the band only when it is let go: redrawing them while it is dragged is slow on the laptop
+        # that is also recording
+        self.band.sigRegionChangeFinished.connect(self._band_released)
+        self._band_full = (0.0, 1.0)  # the whole run (or day): what a double click on the strip goes back to
+        self.overview.scene().sigMouseClicked.connect(self._strip_clicked)
+        self._day_timer = QTimer(self)  # the whole day, a plot zoomed: load the stretch once the zooming stops
         self._day_timer.setSingleShot(True)
         self._day_timer.setInterval(DAY_LOAD_MS)
-        self._day_timer.timeout.connect(self._load_day_stretch)
+        self._day_timer.timeout.connect(lambda: self._load_day_stretch() if self.timeline is not None
+                                        else self._show_pressures())
         self.taps_view = RunTapsView()
         pages = QTabWidget()
-        pages.addTab(self.plots, "Run")
+        pages.addTab(run_page, "Run")
         pages.addTab(self.taps_view, "Taps")
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -201,9 +225,16 @@ class RunCheckTab(QWidget):
         flicking between tabs costs nothing. The whole day is reread on Refresh."""
         self.paths = DayPaths(Path(self.day.text()))
         try:
-            self.taps_view.set_labels(day_tap_map(self.paths).labels)  # the day workbook's Tap map
-        except (OSError, ValueError, KeyError):
+            tap_map = day_tap_map(self.paths)  # the day workbook's Tap map
+            self.taps_view.set_labels(tap_map.labels)
+            source = (self.paths.plan_file, self.paths.plan_file.stat().st_mtime)
+            if source != self._map_source:  # draw the skins again only when the workbook changed
+                self.pressures.set_map(tap_map)
+                self._map_source = source
+        except (OSError, ValueError, KeyError) as error:
             self.taps_view.set_labels(("(no tap map in the day workbook)",) * len(TAP_COLUMNS))
+            self.pressures.set_map(None, str(error))
+            self._map_source = None
         current = self.run_box.currentText()
         runs = self.paths.recorded_runs()
         self.run_box.blockSignals(True)
@@ -231,6 +262,7 @@ class RunCheckTab(QWidget):
         self.overview.clear()
         self.steady.setRowCount(0)
         self.checks.setRowCount(0)
+        self.lower.setCurrentWidget(self.pressures if what == WHOLE_DAY else self.steady)
         if what == WHOLE_DAY:
             self._show_day()
         elif not what:
@@ -388,6 +420,9 @@ class RunCheckTab(QWidget):
         """Time from the run's start (None), or the time of day since `origin` (the whole day)."""
         for plot in (*self.panels, self.overview.getPlotItem()):
             plot.setAxisItems({"bottom": pg.AxisItem("bottom") if origin is None else ClockAxis(origin)})
+        for plot in self.panels[:-1]:  # the times once, under the bottom plot: the others keep their height for data
+            plot.getAxis("bottom").setStyle(showValues=False)
+            plot.getAxis("bottom").setHeight(4)
         self.panels[-1].setLabel("bottom", RUN_AXIS if origin is None else "time of day")
 
     def _shade(self, plot: pg.PlotItem, start: float, end: float, brush: tuple[int, int, int, int]) -> None:
@@ -466,7 +501,8 @@ class RunCheckTab(QWidget):
                 _note(plot, "no loads (DAQ off, or the load cell not set up: daq.json, a tare)")
 
     def _show_taps(self, tick: pl.DataFrame | None, dead: set[int]) -> None:
-        """The Taps page: every tap's per-tick pressure against the tick's x."""
+        """The Taps page: every tap's per-tick pressure against the tick's x (and the pressures over the band)."""
+        self._tick, self._dead = tick, frozenset(dead)
         if tick is None or not any(c in tick.columns for c in TAP_COLUMNS):
             note = "no tick data" if tick is None else (
                 "recorded before 7 Dec 2026, when the taps were renumbered as on the model: its tap_xx are the old "
@@ -478,18 +514,41 @@ class RunCheckTab(QWidget):
         note = "" if np.isfinite(values).any() else "no tap pressures: the taps were not zeroed (the raw frames are kept)"
         self.taps_view.show_run(tick["x"].to_numpy(), values, dead, note)
         self.taps_view.set_x(*self.band.getRegion())
+        self._show_pressures()
+
+    def _show_pressures(self) -> None:
+        """The Pressures tab: each tap's mean over the band's stretch, on the skins."""
+        start, end = self.band.getRegion()
+        means = None if self._tick is None else tap_means(self._tick, start, end, dead=self._dead)
+        if means is None:
+            self.pressures.show_pressures(None, None)
+            self.pressures.show_note("no tap pressures in this stretch (PCB off, the taps not zeroed, or the old tap "
+                                     "numbers)")
+            return
+        pa, working = means
+        off = len(TAP_COLUMNS) - int(working.sum())
+        self.pressures.show_pressures(pa, working)
+        self.pressures.show_note(f"each tap's mean over the band ({end - start:.1f} s)"
+                                 + (f"; {off} off-scale, hollow" if off else ""))
 
     # ---- the band ---------------------------------------------------------------------------------------------------
 
     def _set_band(self, start: float, end: float) -> None:
+        self._band_full = (start, end)
         self.overview.addItem(self.band)
         self.overview.setXRange(start, end, padding=0.01)
         self.band.setBounds((start, end))
-        self.band.setRegion((start, end))
-        self._band_settled()
+        self.band.setRegion((start, end))  # fires _band_released
 
-    def _band_moved(self) -> None:
-        """The band moved: the plots below show its stretch (the whole day: loaded once it stops)."""
+    def _strip_clicked(self, event: object) -> None:
+        """A double click on the strip (the band or around it): back to the whole run or day."""
+        if getattr(event, "double", lambda: False)():
+            start, end = self._band_full
+            self.overview.setXRange(start, end, padding=0.01)
+            self.band.setRegion((start, end))  # fires _band_released
+
+    def _band_released(self) -> None:
+        """The band was let go (or set): the plots below show its stretch; the whole day loads it now."""
         if self._syncing:
             return
         self._syncing = True
@@ -497,10 +556,16 @@ class RunCheckTab(QWidget):
         self.panels[0].setXRange(start, end, padding=0)
         self.taps_view.set_x(start, end)
         self._syncing = False
+        if self.timeline is not None:
+            self._day_timer.stop()
+            self._load_day_stretch()  # draws the pressures too
+        else:
+            self._show_pressures()
 
     def _band_settled(self) -> None:
-        if self.timeline is not None:
-            self._day_timer.start()
+        """A plot zoomed or panned (it fires many times): once it stops, the whole day loads the stretch (a run: the
+        pressures follow)."""
+        self._day_timer.start()
 
     def _panels_moved(self) -> None:
         """A plot was zoomed or panned: the band follows."""
@@ -517,8 +582,7 @@ class RunCheckTab(QWidget):
         """A steady point clicked: show it from just before its start (the transient) to just after its hold."""
         if row < len(self._steady_times):
             start, end = self._steady_times[row]
-            self.band.setRegion((start - LOOK_MARGIN_S, end + LOOK_MARGIN_S))
-            self._band_settled()
+            self.band.setRegion((start - LOOK_MARGIN_S, end + LOOK_MARGIN_S))  # fires _band_released
 
     def _look_at_item(self, row: int, _column: int) -> None:
         """The whole day: a run, pause or event clicked: show it (an event with some time either side)."""
@@ -526,8 +590,7 @@ class RunCheckTab(QWidget):
             return
         start, end = self._items[row]
         margin = EVENT_MARGIN_S if end == start else LOOK_MARGIN_S
-        self.band.setRegion((start - margin, end + margin))
-        self._band_settled()
+        self.band.setRegion((start - margin, end + margin))  # fires _band_released
 
 
 def _note(plot: pg.PlotItem, text: str) -> None:

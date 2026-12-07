@@ -202,7 +202,7 @@ SAFETY = {
         "device": PCB,
         "sample rate": "50 (status line every 20 ms)",
         "saved at": "every status line (pcb/*.parquet: armed, watchdog_trips)",
-        "notes": "No U command for 200 ms -> every servo to its neutral pulse. Test in run A7",
+        "notes": "No U command for 200 ms -> every servo to its neutral pulse. Test in run A5",
     },
 }
 
@@ -216,9 +216,9 @@ TIMING: dict[str, dict[str, str]] = {
              "'P 500'; at 1000 Hz the ESP32 kept up with only ~860 frames/s, 6 Dec 2026). The NI USB-6251 has the "
              "load cell (and q, temperature if plugged in). TODO: its rate",
     },
-    "Actuator delay": {"F": "Board guide: a command lands within one 20 ms PWM frame. TODO: measure (run A6)"},
+    "Actuator delay": {"F": "Board guide: a command lands within one 20 ms PWM frame. TODO: measure (run A4, filmed in slow motion)"},
     "Servo lag (time constant)": {
-        "F": "Board guide: MG90S about 0.09 s per 60 deg at 5 V, a 10 deg step about 15 ms. TODO: measure (run A6)",
+        "F": "Board guide: MG90S about 0.09 s per 60 deg at 5 V, a 10 deg step about 15 ms. TODO: measure (run A4, filmed in slow motion)",
     },
     "Watchdog timeout": {"B": "0.2", "D": "in PCB firmware", "E": "src/hw/pcb/pcb.ino WATCHDOG_MS",
                          "F": "No U command for 200 ms -> neutral. The recorder sends one every 10 ms"},

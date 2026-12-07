@@ -41,7 +41,8 @@ def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) ->
 
 
 class TapView(QWidget):
-    def __init__(self, zero_taps: Callable[[], None]) -> None:
+    def __init__(self, zero_taps: Callable[[], None] | None) -> None:
+        """zero_taps: what the Zero taps button does (None: no button, a view of recorded pressures)."""
         super().__init__()
         self.field: tap_field.TapField | None = None  # drawn once the day's tap map is set (set_map)
         self.tap_names: dict[int, str] = {}
@@ -53,10 +54,6 @@ class TapView(QWidget):
         self.status = QLabel("choose the day folder: its workbook's Tap map says where each tap is")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.RichText)
-        zero = QPushButton("Zero taps (wind off)")
-        zero.setToolTip("Average every channel for 2 s with the tunnel OFF and use it as the zero from now on "
-                        "(saved with the day)")
-        zero.clicked.connect(zero_taps)
         self.range_pa = QDoubleSpinBox()
         self.range_pa.setRange(1.0, 10_000.0)
         self.range_pa.setDecimals(0)
@@ -69,7 +66,12 @@ class TapView(QWidget):
         header = QHBoxLayout()
         header.addWidget(self.status, stretch=1)
         header.addWidget(self.range_pa, alignment=Qt.AlignmentFlag.AlignTop)
-        header.addWidget(zero, alignment=Qt.AlignmentFlag.AlignTop)
+        if zero_taps is not None:
+            zero = QPushButton("Zero taps (wind off)")
+            zero.setToolTip("Average every channel for 2 s with the tunnel OFF and use it as the zero from now on "
+                            "(saved with the day)")
+            zero.clicked.connect(zero_taps)
+            header.addWidget(zero, alignment=Qt.AlignmentFlag.AlignTop)
 
         self.graphics = pg.GraphicsLayoutWidget()
         layout = QVBoxLayout(self)
@@ -149,9 +151,15 @@ class TapView(QWidget):
             zero = "<b>zeroing ... (wind must be off)</b>"
         pressed = f"<br><b style='color:#ffb74d'>{snap.tap_pressed}</b>" if snap.tap_pressed else ""
         self.status.setText(f"{zero}<br>{snap.tap_status}{pressed}")
+        self.show_pressures(snap.taps_pa, snap.taps_working)
+
+    def show_note(self, text: str) -> None:
+        self.status.setText(text)
+
+    def show_pressures(self, pa: np.ndarray | None, working: np.ndarray | None) -> None:
+        """The contour and dots of these pressures (n_taps, Pa) and which taps work; None: the bare wing."""
         if self.field is None:
             return
-        pa, working = snap.taps_pa, snap.taps_working
         if pa is None or working is None:  # no frames lately: show the bare wing, not an old frame
             for image, dots, skin in zip(self.images, self.dots, self.field.skins, strict=True):
                 image.clear()

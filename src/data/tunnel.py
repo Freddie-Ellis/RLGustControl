@@ -24,9 +24,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 
 from src.hw.tunnel.day import EVENTS_FILE, DayPaths
+from src.hw.tunnel.taps import TAP_COLUMNS
 
 RUN_MARGIN_S: float = 2.0  # run_stream's default: this much before and after the run, for its start and end transients
 OVERVIEW_STEP_S: float = 1.0  # day_timeline's overview: one row per this
@@ -228,6 +231,26 @@ def day_items(timeline: DayTimeline) -> pl.DataFrame:
         pl.col("day_s").alias("start_s"), pl.col("day_s").alias("end_s"), pl.lit("event").alias("kind"),
         pl.lit("event").alias("what"), pl.col("text").alias("detail"), pl.lit("").alias("status"))
     return pl.concat([runs, pauses, events]).sort("start_s")
+
+
+TAP_RANGE_PA: float = 10_000.0  # the taps' sensors (GZP160-010S) read +-10 kPa: a mean beyond is an off-scale sensor
+
+
+def tap_means(tick: pl.DataFrame, start: float, end: float, x: str = "x", dead: frozenset[int] = frozenset()
+              ) -> tuple[NDArray[np.float64], NDArray[np.bool_]] | None:
+    """Every tap's mean pressure [Pa] over the rows with `x` in start..end (TAP_COLUMNS order), and which taps are
+    working: not in `dead` (off-scale in a run's check), a mean inside the sensors' range. None if no row there
+    has a tap pressure (the PCB off, the taps not zeroed, or a stretch recorded with the old tap numbers)."""
+    window = tick.filter(pl.col(x).is_between(start, end))
+    if window.is_empty() or not any(c in window.columns for c in TAP_COLUMNS):
+        return None
+    pa = window.select(pl.col(c).cast(pl.Float64).mean() if c in window.columns else pl.lit(None, pl.Float64).alias(c)
+                       for c in TAP_COLUMNS).to_numpy()[0].astype(np.float64)
+    if not np.isfinite(pa).any():
+        return None
+    working = np.isfinite(pa) & (np.abs(pa) < TAP_RANGE_PA)
+    working[list(dead)] = False
+    return np.nan_to_num(pa), working
 
 
 def tap_median(tick: pl.DataFrame) -> pl.Series:

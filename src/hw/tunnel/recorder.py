@@ -57,10 +57,12 @@ from src.hw.tunnel.loadcell import (
     coefficients,
     freestream,
     load_setup,
+    rating_use,
+    read_setup,
     load_tare,
     setup_summary,
 )
-from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, to_frame
+from src.hw.tunnel.schedule import RAMP_DEG_S, SURFACE_COLUMNS, Segment, read_schedule, time_left_s, to_frame
 from src.hw.tunnel.taps import (
     RAW_COLUMNS,
     ZERO_S,
@@ -236,6 +238,7 @@ class Snapshot:
     n_segments: int
     label: str
     phase_left_s: float  # time left in a settle or hold, nan otherwise
+    run_left_s: float  # rough time left in the run (schedule.time_left_s), nan between runs
     alpha_target: float
     stand: StandStatus | None
     stand_log: list[str]
@@ -254,6 +257,8 @@ class Snapshot:
     tap_status: str  # the PCB's ADC health: which answer, CRC errors, missed and dropped frames
     tap_pressed: str  # the channel that moved most, for mapping by hand ("" while none stands out)
     loadcell_status: str  # the load cell: "" without the NI DAQ, else what it is missing or which tare it uses
+    load_rating: list[float] | None  # the load cell's rated range per load (LOAD_COLUMNS), from daq.json; None: not known
+    load_use: dict[str, float]  # each load's latest value as a fraction of its rating (empty: no rating or no loads)
 
 
 # ---- Recorder -------------------------------------------------------------------------------------------------------
@@ -293,6 +298,7 @@ class Recorder:
         self.taps = TapCalibration(TapZero.load(paths.tap_zero_file), tap_map)
         # the load cell, with the NI DAQ: the day's setup (daq.json) and the tare in use; reloaded on reload_loadcell
         self.loadcell: LoadCell | None = None
+        self.load_rating: list[float] | None = None  # the load cell's rating (daq.json), read on start and reload
         self.zeroing: tuple[float, list[np.ndarray]] | None = None  # (end time, raw frames so far) while zeroing
         self.tap_view: deque[np.ndarray] = deque(maxlen=TAP_VIEW_TICKS)  # per-tick raw means
         self.taps_working = np.ones(CONFIG.rig.n_taps, dtype=bool)  # off-scale taps (broken sensors) are False
@@ -315,6 +321,7 @@ class Recorder:
 
     def start(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.load_rating = read_setup(self.paths).rating  # with any DAQ: the mock's loads are drawn against it too
         if self.specs["daq"] == NI:
             self.loadcell = LoadCell(load_setup(self.paths), load_tare(self.paths))
         self.devices = open_devices(self.specs["stand"], self.specs["pcb"], self.specs["daq"], self.now,
@@ -599,8 +606,10 @@ class Recorder:
                 self.alpha_target = float(args[0])
                 self.devices.stand.go_to(self.alpha_target)
         elif name == "reload_loadcell":
+            self.load_rating = read_setup(self.paths).rating
             if self.loadcell is None:
-                self._say("the load cell is only read with the NI DAQ: nothing to reload")
+                self._say("load cell rating reloaded" + ("" if self.load_rating else " (none in daq.json)")
+                          + "; the rest of the setup is only used with the NI DAQ")
             else:
                 self.loadcell = LoadCell(load_setup(self.paths), load_tare(self.paths))
                 tare = self.loadcell.tare
@@ -1000,15 +1009,24 @@ class Recorder:
             session=self.session, t=t, phase=self.phase, paused=self.paused, pause_reason=self.pause_reason,
             run=run.run if run else "", plan_id=run.plan_id if run else "",
             segment=run.index if run else -1, n_segments=len(run.segments) if run else 0,
-            label=run.segment.label if run else "", phase_left_s=left, alpha_target=self.alpha_target,
+            label=run.segment.label if run else "", phase_left_s=left,
+            run_left_s=math.nan if run is None else time_left_s(run.segments, run.index, self.phase, left),
+            alpha_target=self.alpha_target,
             stand=self.stand, stand_log=self.devices.stand.log(), pcb_log=self.devices.pcb.log(), health=self.health(t), cmd=list(self.cmd),
             target=list(self.target), q=self.q, late_ticks=self.clock.misses, messages=messages, plot=plot,
             taps_pa=taps_pa, taps_working=taps_working, tap_zero=self.taps.zero.time if self.taps.zero else "",
             tap_zeroing=self.zeroing is not None, tap_status=self.tap_status, tap_pressed=self._pressed(taps_pa),
-            loadcell_status=self._loadcell_status(),
+            loadcell_status=self._loadcell_status(), load_rating=self.load_rating, load_use=self._load_use(row),
         )
         with self._lock:
             self._snapshot = snapshot
+
+    def _load_use(self, row: dict[str, Any]) -> dict[str, float]:
+        """The latest tick's loads as fractions of the load cell's rating (none without a rating or loads)."""
+        if self.load_rating is None or any(row[c] is None for c in LOAD_COLUMNS):
+            return {}
+        use = rating_use(np.array([row[c] for c in LOAD_COLUMNS], dtype=np.float64), self.load_rating)
+        return dict(zip(LOAD_COLUMNS, use.tolist(), strict=True))
 
     def _loadcell_status(self) -> str:
         if self.loadcell is None:

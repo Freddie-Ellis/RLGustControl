@@ -14,7 +14,7 @@ the rig has really got there. For each segment, in order:
     4. hold:    hold_s, the steady window (tick.steady is True), unless anything moves or a device drops out, which
                 restarts the settle.
 mode: "auto" plays the segment and moves on; "operator" holds after hold_s until the operator presses Next (e.g. hanging
-weights in A2); "stop_commands" stops sending surface commands for hold_s (the watchdog test, A7).
+weights); "stop_commands" stops sending surface commands for hold_s (the watchdog test, A5).
 
 CSV columns: segment, label, mode, speed_m_s (what the tunnel should be set to; the operator sets it), alpha_deg,
 deg_00..deg_11 (surface order of CONFIG.rig.surface_names), ramp_deg_s, settle_s, hold_s. Edit a CSV by hand to change
@@ -22,6 +22,7 @@ a run; --force overwrites hand edits.
 """
 
 import argparse
+import math
 import re
 import zlib
 from dataclasses import dataclass
@@ -39,8 +40,9 @@ N_SURFACES: int = CONFIG.rig.n_surfaces
 SURFACE_COLUMNS: list[str] = [f"deg_{k:02d}" for k in range(N_SURFACES)]
 MODES: tuple[str, ...] = ("auto", "operator", "stop_commands")
 
-RAMP_DEG_S: float = 60.0  # TODO: from the servos' wind-on speed (run A6). Surface speed between points
-STEP_RAMP_DEG_S: float = 1000.0  # A6 / C16 step responses: faster than any servo, so the step is the servo's own
+STAND_DEG_S: float = 2.0  # TODO: the stand's real speed, from a timed move. Only for time estimates
+RAMP_DEG_S: float = 60.0  # TODO: from the servos' wind-on speed (run C16). Surface speed between points
+STEP_RAMP_DEG_S: float = 1000.0  # A4 / C16 step responses: faster than any servo, so the step is the servo's own
 SETTLE_S: float = 0.5  # the plan's D runs: "Hold 4 s: 0.5 s settle + 3.5 s average". The plan's hold includes it
 MIN_HOLD_S: float = 0.5
 # Random actuation (D8-D10): move to a random point, wait a second, move again
@@ -48,9 +50,9 @@ RANDOM_SETTLE_S: float = 0.3
 RANDOM_HOLD_S: float = 0.7
 SPLITTER_CLOSED_FRACTION: float = 0.2  # share of random / LHS points with each splitter closed, as in the CFD design
 ALPHA_RAMP_STEP_DEG: float = 1.0  # "0 > 20 over 60 s": the stand moves in steps (it has no speed control)
-STEP_SEQUENCE: tuple[float, ...] = (0.0, 25.0, 0.0, -25.0, 0.0)  # A6 / C16 step responses
+STEP_SEQUENCE: tuple[float, ...] = (0.0, 25.0, 0.0, -25.0, 0.0)  # A4 / C16 step responses
 SPLITTER_STEP_SEQUENCE: tuple[float, ...] = (0.0, 35.0, 0.0)
-WATCHDOG_TEST_DEG: float = 20.0  # A7: all surfaces here, then commands stop
+WATCHDOG_TEST_DEG: float = 20.0  # A5: all surfaces here, then commands stop
 
 
 @dataclass(frozen=True)
@@ -291,13 +293,25 @@ def read_schedule(path: Path) -> list[Segment]:
     return segments
 
 
-def duration_s(segments: list[Segment], stand_deg_s: float = 2.0) -> float:
-    """Rough playing time: ramps, settles, holds, and the stand moving at `stand_deg_s` (operator points excluded)."""
-    total, here, alpha = 0.0, neutral(), segments[0].alpha_deg if segments else 0.0
+def duration_s(segments: list[Segment], stand_deg_s: float = STAND_DEG_S, after: Segment | None = None) -> float:
+    """Rough playing time: ramps, settles, holds, and the stand moving at `stand_deg_s` (operator points excluded),
+    from where `after` left the rig (None: neutral, at the first point's alpha)."""
+    here = after.deg if after is not None else neutral()
+    alpha = after.alpha_deg if after is not None else segments[0].alpha_deg if segments else 0.0
+    total = 0.0
     for s in segments:
         total += abs(s.alpha_deg - alpha) / stand_deg_s + ramp_time(here, s.deg, s.ramp_deg_s) + s.settle_s + s.hold_s
         here, alpha = s.deg, s.alpha_deg
     return total
+
+
+def time_left_s(segments: list[Segment], index: int, phase: str, phase_left_s: float) -> float:
+    """Rough time left in a run playing segment `index` in `phase` (phase_left_s: what is left of a settle or hold):
+    the rest of this segment, then every later one (duration_s). Operator holds count as nothing."""
+    s = segments[index]
+    now = {"settle": phase_left_s + s.hold_s, "hold": phase_left_s, "no_commands": phase_left_s,
+           "operator": 0.0}.get(phase, s.settle_s + s.hold_s)  # alpha, ramp: still moving, then settle and hold
+    return (0.0 if math.isnan(now) else now) + duration_s(segments[index + 1:], after=s)
 
 
 def generate(paths: DayPaths = DayPaths(), only: list[str] | None = None, force: bool = False) -> None:

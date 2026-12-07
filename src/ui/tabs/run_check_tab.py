@@ -53,7 +53,16 @@ from qtpy.QtWidgets import (
 )
 
 from src.config import CONFIG
-from src.data.tunnel import DayTimeline, day_items, day_stream, day_timeline, paused_spans, tap_means, tap_median
+from src.data.tunnel import (
+    DayTimeline,
+    day_items,
+    day_steady_points,
+    day_stream,
+    day_timeline,
+    paused_spans,
+    tap_means,
+    tap_median,
+)
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
@@ -67,7 +76,7 @@ PAUSE_BRUSH = (255, 170, 60, 70)
 RUN_BRUSH = {"complete": (80, 200, 120, 55), "aborted": (229, 115, 115, 70)}  # any other status: OTHER_RUN_BRUSH
 OTHER_RUN_BRUSH = (160, 160, 160, 55)
 BAND_BRUSH = (100, 160, 255, 50)
-STEADY_COLUMNS = ("segment", "label", "status", "resettles", "n", "alpha", "q", "lift", "drag", "C_L", "C_D", "C_m",
+STEADY_COLUMNS = ("run", "segment", "label", "status", "resettles", "n", "alpha", "q", "lift", "drag", "C_L", "C_D", "C_m",
                   "C_l", "fx", "fy", "fz", "mx", "my", "mz")
 FORCES = ("fx", "fy", "fz")  # with lift and drag (FREESTREAM, dashed) on the forces panel
 FREESTREAM = ("lift", "drag")
@@ -146,6 +155,8 @@ class RunCheckTab(QWidget):
         self.lower = QTabWidget()
         self.lower.addTab(self.steady, "Steady points")
         self.lower.addTab(self.pressures, "Pressures")
+        self.lower.currentChanged.connect(lambda _: self._day_steady())
+        self._day_steady_shown = False  # the whole day's steady points are read once, when first looked at
         left.addWidget(head)
         left.addWidget(self.lower)
         left.setSizes([420, 380])
@@ -343,6 +354,8 @@ class RunCheckTab(QWidget):
             self.summary.setText(f"<span style='color:{BAD}'>cannot read the day: {error}</span>")
             return
         self.timeline = timeline
+        self._day_steady_shown = False
+        self._day_steady()
         self._set_time_axes(timeline.origin)
         runs = timeline.runs
         counts = {s: int((runs["status"] == s).sum()) for s in ("complete", "aborted")}
@@ -576,6 +589,19 @@ class RunCheckTab(QWidget):
         self.taps_view.set_x(start, end)
         self._syncing = False
         self._band_settled()
+
+    def _day_steady(self) -> None:
+        """The whole day: every run's steady points, on the day clock (read when the tab is first shown)."""
+        if self.timeline is None or self._day_steady_shown or self.lower.currentWidget() is not self.steady:
+            return
+        self._day_steady_shown = True
+        try:
+            steady = day_steady_points(self.paths, self.timeline)
+        except Exception as error:  # a half-written run or an old layout: say so in the table, do not crash
+            steady = pl.DataFrame({"run": [f"cannot read the steady points: {error}"]})
+        if steady.is_empty():
+            steady = pl.DataFrame({"run": ["no steady points yet: no run has finished a hold"]})
+        self._show_steady(steady, 0.0)
 
     def _look_at_point(self, row: int, _column: int) -> None:
         """A steady point clicked: show it from just before its start (the transient) to just after its hold."""

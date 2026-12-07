@@ -236,6 +236,46 @@ def day_items(timeline: DayTimeline) -> pl.DataFrame:
 TAP_RANGE_PA: float = 10_000.0  # the taps' sensors (GZP160-010S) read +-10 kPa: a mean beyond is an off-scale sensor
 
 
+def day_steady_points(paths: DayPaths, timeline: DayTimeline) -> pl.DataFrame:
+    """Every recorded run's steady points in one table, as steady_points gives them per run (the segment's targets
+    and times, and the mean and std of every numeric tick column over its hold) with a `run` column, in time order;
+    t_start, t_hold_start and t_hold_end on the day clock (day_s), so a row can be found on the timeline. One read of
+    the day's tick rows, not one per run."""
+    offsets = dict(timeline.sessions.iter_rows())
+    holds = []
+    for run in timeline.runs["run"].to_list():
+        try:
+            m = meta(paths, run)
+            segs = segments(paths, run).filter(pl.col("t_hold_start").is_not_null(), pl.col("t_hold_end").is_not_null())
+        except (OSError, pl.exceptions.PolarsError):  # a half-written run: leave it out, the rest still show
+            continue
+        offset = offsets.get(str(m["session"]))
+        if segs.is_empty() or offset is None:
+            continue
+        times = [c for c in ("t_start", "t_alpha_done", "t_ramp_done", "t_hold_start", "t_hold_end") if c in segs.columns]
+        holds.append(segs.with_columns(pl.lit(run).alias("run"), *[(pl.col(c) + offset).alias(c) for c in times]))
+    if not holds:
+        return pl.DataFrame()
+    table = pl.concat(holds, how="diagonal_relaxed").sort("t_hold_start")
+    windows = table.select(pl.col("run").alias("hold_run"), pl.col("segment").alias("hold_segment"),
+                           "t_hold_start", "t_hold_end").lazy()
+    tick = stream(paths, "tick").join(timeline.sessions.lazy(), on="session").with_columns(
+        day_s=pl.col("offset_s") + pl.col("t"))
+    numeric = [c for c, t in tick.collect_schema().items()
+               if t.is_numeric() and c not in ("tick", "t", "segment", "offset_s", "day_s")]
+    # each tick to the last hold that started before it, kept only inside that hold's final window (holds never
+    # overlap): exactly steady_points' rows, with the holds a resettle cut short left out
+    held = (tick.sort("day_s")
+            .join_asof(windows, left_on="day_s", right_on="t_hold_start", strategy="backward")
+            .filter(pl.col("day_s").is_between(pl.col("t_hold_start"), pl.col("t_hold_end"))))
+    stats = (held.group_by("hold_run", "hold_segment")
+             .agg(pl.len().alias("n"), *[pl.col(c).mean().alias(c) for c in numeric],
+                  *[pl.col(c).std().alias(f"{c}_std") for c in numeric])
+             .rename({"hold_run": "run", "hold_segment": "segment"})
+             .collect())
+    return table.join(stats, on=["run", "segment"], how="left", suffix="_held").sort("t_start")
+
+
 def tap_means(tick: pl.DataFrame, start: float, end: float, x: str = "x", dead: frozenset[int] = frozenset()
               ) -> tuple[NDArray[np.float64], NDArray[np.bool_]] | None:
     """Every tap's mean pressure [Pa] over the rows with `x` in start..end (TAP_COLUMNS order), and which taps are

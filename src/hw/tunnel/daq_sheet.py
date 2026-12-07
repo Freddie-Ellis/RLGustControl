@@ -156,12 +156,14 @@ SURFACES = {
         "channel": f"Header S{CONFIG.rig.servo_headers[k]}, GPIO {SERVO_GPIO[CONFIG.rig.servo_headers[k] - 1]} "
                    + ("(checked on the model)" if k in HEADERS_CHECKED else "(TODO: check on the model)"),
         "saved at": "every tick (tick cmd_xx, deg) and the pulse the PCB output (pcb us_xx, every 20 ms)",
-        "range": f"{CONFIG.rig.min_deg[k]:g} to {CONFIG.rig.max_deg[k]:g} deg (CONFIG.rig travel: the servo limits; "
-                 "splitters open one way, upper up and lower down. TODO: each surface's wall, measured on the model)",
+        "range": f"{CONFIG.rig.min_deg[k]:g} to {CONFIG.rig.max_deg[k]:g} deg (CONFIG.rig travel: where the surface hit "
+                 "something on the model, 7 Dec 2026, or the servo's own +-90 deg; splitters open one way, upper up "
+                 "and lower down)",
         "resolution": "about 0.5 deg (5 us servo dead band)",
         "calibration": f"us = {CONFIG.rig.servo_neutral_us[k]} + {CONFIG.rig.servo_us_per_deg[k]:.3f} * deg "
-                       "(spec sheet: 1500 us centre, 500/2500 us = -+90 deg; 1000-2000 us gave about 90 deg on the bench; "
-                       "neutral: 1500 us set flush on the model, 7 Dec 2026; TODO: measure the scale on the model, CONFIG.rig)",
+                       "(measured on the model, 7 Dec 2026: about 90 deg per 1000 us through each linkage, splitters "
+                       "65 deg at their 750 us stop; the sign makes + the CFD's positive, mirrored servos opposite; "
+                       "neutral 1500 us set flush. CONFIG.rig)",
         "code": "src/hw/tunnel/recorder.py -> SerialPcb.command: a U line every 10 ms; firmware clamps to 500-2500 us "
                 "and to this channel's own limits, " + "{}-{} us".format(*CONFIG.rig.servo_limits_us()[CONFIG.rig.servo_headers[k] - 1])
                 + " (L command, saved in flash, sent from CONFIG.rig.servo_limits_us on every connect)",

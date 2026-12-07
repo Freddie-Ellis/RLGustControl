@@ -1,9 +1,11 @@
-"""The Data tab: any parquet dataset under runs/ (a file, or a recording stream's folder of parts) as a table.
+"""The Data tab: any parquet dataset under runs/ as a table: a file, or a recording (one device's stream for one
+session, saved in chunks a few seconds long and read as one table).
 
-Pick a dataset; tick the columns to load (search to find them); filter the rows with an SQL condition (`run = 'B13'
-AND steady`, `q > 100`); click a header to sort. Highlight rows by a second condition, colour numeric cells by value
-(heat map; empty cells grey), select columns and plot them against any X column, see each column's statistics, copy
-cells (Ctrl+C: tab-separated, pastes into Excel) or save the rows shown as CSV.
+Pick a dataset; tick the columns to load (search to find them); pick the rows: a run, a phase, steady holds only, and
+a condition (column, comparison, value), with an SQL condition for anything else; click a header to sort. Highlight
+rows by a second condition, colour numeric cells by value (heat map; empty cells grey), select cells in some columns
+and plot them against X (the plot follows every Apply), see each column's statistics, copy cells (Ctrl+C:
+tab-separated, pastes into Excel) or save the rows shown as CSV.
 
 Display only: src/data/table_browser.py reads, filters, sorts and summarises.
 """
@@ -126,23 +128,52 @@ class FrameModel(QAbstractTableModel):
             self.on_sort()
 
 
+class ConditionRow(QWidget):
+    """A condition picked, not typed: column, comparison, value."""
+
+    def __init__(self, on_enter: Any) -> None:
+        super().__init__()
+        self.column = QComboBox()
+        self.column.setMinimumContentsLength(10)
+        self.operator = QComboBox()
+        self.operator.addItems(table_browser.OPERATORS)
+        self.value = QLineEdit()
+        self.value.setPlaceholderText("value")
+        self.value.setMaximumWidth(110)
+        self.value.returnPressed.connect(on_enter)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for widget in (self.column, self.operator, self.value):
+            layout.addWidget(widget)
+
+    def set_columns(self, columns: list[str]) -> None:
+        self.column.clear()
+        self.column.addItems(["", *columns])
+
+    def condition(self) -> table_browser.Condition:
+        return table_browser.Condition(self.column.currentText(), self.operator.currentText(), self.value.text())
+
+
 class DataTab(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.path: Path | None = None
         self.view: table_browser.TableView | None = None
 
+        self.plotted: list[str] = []  # the columns on the plot: drawn again after every Apply
         self.dataset = QComboBox()
-        self.dataset.setEditable(True)
         self.dataset.setMinimumContentsLength(60)
-        self.dataset.activated.connect(lambda _: self._open(Path(self.dataset.currentText())))
+        self.dataset.setToolTip("Every dataset under runs/: files, and recordings (one device's stream for one "
+                                "session, read as one table)")
+        self.dataset.activated.connect(lambda _: self._open(Path(self.dataset.currentData())))
         rescan = QPushButton("Rescan")
         rescan.setToolTip(f"List every dataset under {table_browser.DATA_ROOT} again")
         rescan.clicked.connect(self._list_datasets)
         browse = QPushButton("File...")
         browse.clicked.connect(self._browse_file)
-        folder = QPushButton("Stream folder...")
-        folder.setToolTip("A folder of part files (a recording stream: data/continuous/<session>/tick, ...)")
+        folder = QPushButton("Recording folder...")
+        folder.setToolTip("One device's recording for one session (data/continuous/<session>/daq, tick, ...): its "
+                          "chunk files part-00000.parquet, part-00001 ... read as one table")
         folder.clicked.connect(self._browse_folder)
         top = QHBoxLayout()
         top.addWidget(QLabel("Dataset"))
@@ -150,12 +181,15 @@ class DataTab(QWidget):
         for button in (rescan, browse, folder):
             top.addWidget(button)
 
+        self.run = QComboBox()
+        self.run.setMinimumContentsLength(8)
+        self.phase = QComboBox()
+        self.steady = QCheckBox("Steady holds only")
+        self.condition = ConditionRow(self._load)
         self.where = QLineEdit()
-        self.where.setPlaceholderText("filter rows (SQL, as after WHERE): run = 'B13' AND steady AND q > 100")
+        self.where.setPlaceholderText("more, in SQL (optional): abs(fz) > 20 OR q < 50")
         self.where.returnPressed.connect(self._load)
-        self.mark = QLineEdit()
-        self.mark.setPlaceholderText("highlight rows: abs(fz) > 40")
-        self.mark.returnPressed.connect(self._load)
+        self.mark = ConditionRow(self._load)
         self.heat = QCheckBox("Heat map")
         self.heat.setToolTip("Colour each numeric cell by its value within its column (light low, dark high)")
         self.heat.toggled.connect(lambda on: self.model.set_colours(self.model.highlight, on))
@@ -167,11 +201,20 @@ class DataTab(QWidget):
         apply = QPushButton("Apply")
         apply.clicked.connect(self._load)
         filters = QHBoxLayout()
-        filters.addWidget(self.where, stretch=3)
-        filters.addWidget(self.mark, stretch=2)
-        filters.addWidget(self.heat)
-        filters.addWidget(self.max_rows)
+        for text, widget in (("Run", self.run), ("Phase", self.phase)):
+            filters.addWidget(QLabel(text))
+            filters.addWidget(widget)
+        filters.addWidget(self.steady)
+        filters.addWidget(QLabel("  where"))
+        filters.addWidget(self.condition)
+        filters.addWidget(self.where, stretch=1)
         filters.addWidget(apply)
+        looks = QHBoxLayout()
+        looks.addWidget(QLabel("Highlight rows where"))
+        looks.addWidget(self.mark)
+        looks.addWidget(self.heat)
+        looks.addStretch(1)
+        looks.addWidget(self.max_rows)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("find columns")
@@ -205,6 +248,7 @@ class DataTab(QWidget):
         QShortcut(QKeySequence.StandardKey.Copy, self.table, activated=self._copy)
 
         self.x_column = QComboBox()
+        self.x_column.activated.connect(lambda _: self._draw_plot())
         plot = QPushButton("Plot selected columns")
         plot.setToolTip("Select cells in the columns to plot (Ctrl+click headers for several), then plot them "
                         "against X")
@@ -237,6 +281,7 @@ class DataTab(QWidget):
         layout = QVBoxLayout(self)
         layout.addLayout(top)
         layout.addLayout(filters)
+        layout.addLayout(looks)
         layout.addLayout(actions)
         layout.addWidget(body, stretch=1)
         self._list_datasets()
@@ -244,26 +289,34 @@ class DataTab(QWidget):
     # ---- choosing what to load --------------------------------------------------------------------------------------
 
     def _list_datasets(self) -> None:
-        current = self.dataset.currentText()
+        current = self.dataset.currentData()
         self.dataset.blockSignals(True)
         self.dataset.clear()
-        self.dataset.addItems([str(p) for p in table_browser.datasets()])
-        self.dataset.setCurrentText(current)
+        for path in table_browser.datasets():
+            self.dataset.addItem(table_browser.label(path), str(path))
+        self.dataset.setCurrentIndex(max(self.dataset.findData(current), 0) if current else -1)
         self.dataset.blockSignals(False)
+
+    def _pick(self, path: Path) -> None:
+        """A browsed dataset: shown in the list (added if new), then opened."""
+        index = self.dataset.findData(str(path))
+        if index < 0:
+            self.dataset.addItem(table_browser.label(path), str(path))
+            index = self.dataset.count() - 1
+        self.dataset.setCurrentIndex(index)
+        self._open(path)
 
     def _browse_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open a parquet file", str(table_browser.DATA_ROOT),
                                               "Parquet (*.parquet)")
         if path:
-            self.dataset.setCurrentText(path)
-            self._open(Path(path))
+            self._pick(Path(path))
 
     def _browse_folder(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "Open a stream folder of part files",
+        path = QFileDialog.getExistingDirectory(self, "Open a recording folder (its chunk files as one table)",
                                                 str(table_browser.DATA_ROOT))
         if path:
-            self.dataset.setCurrentText(path)
-            self._open(Path(path))
+            self._pick(Path(path))
 
     def _open(self, path: Path) -> None:
         """A new dataset: list its columns (the first DEFAULT_COLUMNS ticked), clear the sort, load."""
@@ -288,6 +341,14 @@ class DataTab(QWidget):
         self.x_column.addItems(["(row)", *schema.keys()])
         if "t" in schema:
             self.x_column.setCurrentText("t")
+        for box, column in ((self.run, "run"), (self.phase, "phase")):
+            box.clear()
+            box.addItems([table_browser.ANY, *table_browser.values(path, column)])
+            box.setEnabled(column in schema)
+        self.steady.setEnabled("steady" in schema)
+        self.condition.set_columns(list(schema))
+        self.mark.set_columns(list(schema))
+        self.plotted = [c for c in self.plotted if c in schema]
         self._load()
 
     def _ticked(self) -> list[str]:
@@ -312,8 +373,13 @@ class DataTab(QWidget):
         if self.path is None:
             return
         try:
-            view = table_browser.query(self.path, self.where.text(), self._ticked(), self.model.sort_by,
-                                       self.max_rows.value(), self.mark.text())
+            filters = table_browser.Filters(run=self.run.currentText() or table_browser.ANY,
+                                            phase=self.phase.currentText() or table_browser.ANY,
+                                            steady_only=self.steady.isChecked(),
+                                            conditions=(self.condition.condition(),), sql=self.where.text())
+            highlight = table_browser.where(self.path, table_browser.Filters(conditions=(self.mark.condition(),)))
+            view = table_browser.query(self.path, table_browser.where(self.path, filters), self._ticked(),
+                                       self.model.sort_by, self.max_rows.value(), highlight)
         except ValueError as error:
             self.status.setText(f"<span style='color:#e57373'>{error}</span>")
             return
@@ -324,6 +390,7 @@ class DataTab(QWidget):
         shown = f"{view.frame.height:,} rows shown" + (f" (the first {view.frame.height:,})" if view.truncated else "")
         self.status.setText(f"<b>{self.path.name}</b>: {view.matched:,} of {view.total:,} rows match; {shown}; "
                             f"{view.frame.width} of {len(view.columns)} columns; {int(highlight.sum()):,} highlighted")
+        self._draw_plot()
 
     # ---- actions ----------------------------------------------------------------------------------------------------
 
@@ -331,12 +398,18 @@ class DataTab(QWidget):
         return sorted({index.column() for index in self.table.selectionModel().selectedIndexes()})
 
     def _plot(self) -> None:
+        """Plot the columns with selected cells (they stay on the plot through every Apply)."""
+        if self.view is not None:
+            self.plotted = [self.view.frame.columns[c] for c in self._selected_columns()[:MAX_PLOT_SERIES]]
+        self._draw_plot()
+
+    def _draw_plot(self) -> None:
         self.plot.clear()
         if self.view is None:
             return
         frame = self.view.frame
         x_name = self.x_column.currentText()
-        names = [frame.columns[c] for c in self._selected_columns()[:MAX_PLOT_SERIES]]
+        names = [c for c in self.plotted if c in frame.columns]
         x, ys = table_browser.plot_series(frame, x_name if x_name in frame.columns else None, names)
         for k, (name, y) in enumerate(ys.items()):
             self.plot.plot(x, y, pen=series_pen(k), name=name, connect="finite")

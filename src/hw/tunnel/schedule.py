@@ -97,6 +97,12 @@ def one_surface(k: int, deg: float) -> tuple[float, ...]:
     return clamp(values)
 
 
+def one_label(k: int, deg: float) -> str:
+    """A single-surface point's label: the angle it really goes to, and the plan's when the travel cut it short."""
+    done = one_surface(k, deg)[k]
+    return f"{CONFIG.rig.surface_names[k]} {done:g}" + ("" if done == deg else f" (plan {deg:g}, past its travel)")
+
+
 # ---- Parsing the plan's text ----------------------------------------------------------------------------------------
 
 NUMBER = r"[-+]?\d+(?:\.\d+)?"
@@ -228,7 +234,7 @@ def segments_for(row: dict[str, object], matrix: pl.DataFrame) -> list[Segment]:
 
     if found := re.fullmatch(r"surfaces ([\d,\s]+) at (.+)", text):
         ks = [int(k) for k in numbers(found.group(1))]
-        return [seg(f"{names[k]} {d:g}", one_surface(k, d)) for k in ks for d in numbers(found.group(2))]
+        return [seg(one_label(k, d), one_surface(k, d)) for k in ks for d in numbers(found.group(2))]
 
     if found := re.match(r"(\d+) latin hypercube points", text):
         return [seg(f"lhs {i + 1}", p) for i, p in enumerate(latin_hypercube(int(found.group(1)), plan_id))]
@@ -241,12 +247,13 @@ def segments_for(row: dict[str, object], matrix: pl.DataFrame) -> list[Segment]:
         deg = [0.0] * N_SURFACES
         for k, d in re.findall(rf"(\d+)\s*:\s*({NUMBER})", surfaces):
             deg[int(k)] = float(d)
-        return [seg("replay", clamp(deg))]
+        cut = [f"{names[k]} {d:g} -> {c:g}" for k, (d, c) in enumerate(zip(deg, clamp(deg), strict=True)) if d != c]
+        return [seg("replay" + (f" (past the travel: {', '.join(cut)})" if cut else ""), clamp(deg))]
 
     if str(row["test"]).startswith("Single-surface sweep"):
         k = surface_index(str(row["test"]))
         values = numbers(re.sub(r"\(.*?\)", "", surfaces))
-        return [seg(f"{names[k]} {d:g}", one_surface(k, d)) for d in values]
+        return [seg(one_label(k, d), one_surface(k, d)) for d in values]
 
     raise ValueError(f"{plan_id}: no rule for Surfaces {surfaces!r}; write its CSV by hand")
 

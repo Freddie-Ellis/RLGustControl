@@ -30,26 +30,30 @@ class RigParams(BaseModel):
     # Travel of every control surface on the rig: the servo limits, not the CFD mesh's (those are in
     # src/ml/taps/latin_hyper.py). 0 deg is neutral (flush with the wing): the safe state, and where the surfaces sit
     # in a baseline episode. The policy's action -1..1 maps linearly onto min..max, and servo_us never sends more.
-    # TODO: +-90 deg is the servo's own travel (500-2500 us at the nominal scale); cut it to each surface's wall once
-    # measured on the model.
+    # +-90 deg is the servo's own travel (500-2500 us); every surface has its own, shorter range in
+    # surface_travel_deg.
     actuator_min_deg: float = -90
     actuator_max_deg: float = 90
     # The splitter surfaces only open one way, from 0 deg (closed) to their own maximum: the upper splitters open
     # upwards and the lower ones downwards (positive deg = open; servo_us_per_deg's sign turns each servo the right
-    # way). TODO: each splitter's real limit, measured on the model.
+    # way). Their measured opening is in surface_travel_deg.
     splitter_surfaces: tuple[int, ...] = (8, 9, 10, 11)
     splitter_max_deg: float = 90
     # Measured travel of single surfaces on the model [deg], surface -> (min, max): replaces the defaults above for
-    # that surface. Measured 6 Dec 2026 with the PCB console:
-    #   8 upr_splitter_flap_r: flush 1500 us, fully open 750 us, about 80 deg (opens as the pulse falls)
-    #   9 upr_splitter_flap_l: flush 1500 us, fully open 2250 us (mirrored: opens as the pulse RISES). TODO: its open
-    #     angle; 80 deg is surface 8's, used so the measured 2250 us stop holds
-    #  10 lwr_splitter_flap_r: flush 1500 us, fully open 750 us (opens as the pulse falls). TODO: its open angle; 80 deg
-    #     is surface 8's, used so the measured 750 us stop holds
-    #  11 lwr_splitter_flap_l: mirror of 10: flush 1500 us, fully open 2250 us (opens as the pulse RISES). TODO: its
-    #     open angle (80 deg assumed, as surface 8)
-    surface_travel_deg: dict[int, tuple[float, float]] = {8: (0.0, 80.0), 9: (0.0, 80.0), 10: (0.0, 80.0),
-                                                          11: (0.0, 80.0)}
+    # that surface. From the actuator test on the model, 7 Dec 2026 (runs/windtunnel/test/actuators/Book1.xlsx:
+    # angles read at 500 / 1000 / 1500 / 2000 / 2500 us from the PCB console, and the pulses where each surface hit
+    # something). Each left / right pair is given the same range (the readings have a wide error band; a mirrored
+    # pair differing is taken as reading error). The ranges are the pulses where it hit, through servo_us_per_deg:
+    #   0, 1   wingtips:        +-75 deg (667 .. 2333 us of the 500 .. 2500 they reach): further, an all-moving tip
+    #          is only an air brake (7 Dec 2026)
+    #   2, 3   LE flaps:        850 .. 2150 us (+-650 us) -> +-58.5 deg
+    #   4, 5   OB TE flaps:     700 .. 2300 us (+-800 us) -> +-72 deg
+    #   6, 7   IB TE flaps:     750 .. 2250 us (+-750 us) -> +-67.5 deg
+    #   8 - 11 splitters:  flush 1500 us, open at the 750 / 2250 us stop (6 Dec 2026) = 64 - 66 deg -> 0 .. 65 deg
+    #          (the right ones open as the pulse falls, the left ones as it rises: mirrored)
+    surface_travel_deg: dict[int, tuple[float, float]] = {
+        0: (-75.0, 75.0), 1: (-75.0, 75.0), 2: (-58.5, 58.5), 3: (-58.5, 58.5), 4: (-72.0, 72.0), 5: (-72.0, 72.0), 6: (-67.5, 67.5), 7: (-67.5, 67.5),
+        8: (0.0, 65.0), 9: (0.0, 65.0), 10: (0.0, 65.0), 11: (0.0, 65.0)}
     leading_edge_surfaces: tuple[int, ...] = (2, 3)
     # No pressure taps on the fuselage: |y| below this. The fuselage is part of the main-body mesh, so the tap
     # selection excludes it by span. The fuselage is 100 mm wide, treated as constant width along its length.
@@ -88,11 +92,23 @@ class RigParams(BaseModel):
     # pulse width = neutral_us + us_per_deg * deflection. A negative us_per_deg turns a servo mounted the other way
     # round. Nominal (servo spec sheet): 1500 us centre, 500 / 2500 us = -+90 deg; on the bench 1000-2000 us gave only
     # about 90 deg (6 Dec 2026), as the spec says. Neutral: every surface set up on the model so 1500 us is flush
-    # (7 Dec 2026). TODO: measure each scale on the model, through its linkage.
+    # (7 Dec 2026).
     servo_neutral_us: tuple[int, ...] = (1500,) * 12
-    # Surface 8: -750 us over its measured 80 deg (surface degrees, through the linkage). Surfaces 9 and 11 (+750 us,
-    # left servos mirrored) and 10 (-750 us) over TODO: their angles (80 deg assumed, as surface 8).
-    servo_us_per_deg: tuple[float, ...] = (*(1000 / 90,) * 8, -750 / 80, 750 / 80, -750 / 80, 750 / 80)
+    # Scale and direction, from the actuator test on the model (7 Dec 2026, Book1.xlsx above). Through every linkage
+    # a surface turns about 90 deg per 1000 us (wingtips 87 - 90 deg at +-1000 us; 40 - 48 deg at +-500 us), so the
+    # flaps take the servo's 1000 / 90 us per deg; the splitters open 64 - 66 deg over the 750 us to their stop, so
+    # 750 / 65. The sign makes a positive command the CFD's positive (cad/uav/geometry.toml): wingtips and TE flaps
+    # trailing edge up, LE flaps leading edge down, splitters open. Each pair's servos are mirrored, so the right and
+    # left of a pair have opposite signs. Measured: wingtip_r, le_flap_l, obte_flap_l, ibte_flap_l move that way as the
+    # pulse rises; wingtip_l, le_flap_r, obte_flap_r, ibte_flap_r as it falls. TODO: confirm a wingtip's "up" in the
+    # test meant its trailing edge.
+    servo_us_per_deg: tuple[float, ...] = (
+        1000 / 90, -1000 / 90,  # wingtip r, l
+        -1000 / 90, 1000 / 90,  # LE flap r, l
+        -1000 / 90, 1000 / 90,  # OB TE flap r, l
+        -1000 / 90, 1000 / 90,  # IB TE flap r, l
+        -750 / 65, 750 / 65,  # upper splitter r, l
+        -750 / 65, 750 / 65)  # lower splitter r, l
     # Header (1 = S1 ... 12 = S12) each surface's servo is plugged into: surface k on S(k+1). All twelve checked on
     # the model (2, 7, 8 on 6 Dec 2026, the rest by 7 Dec 2026).
     servo_headers: tuple[int, ...] = tuple(range(1, 13))
@@ -100,8 +116,8 @@ class RigParams(BaseModel):
     # short of each wall once each surface is swept on the model.
     servo_min_us: int = 500
     servo_max_us: int = 2500
-    # Where a servo sits when its power comes on and after a watchdog trip (the PCB's saved neutral, its N command),
-    # if not at 0 deg (flush), surface -> pulse [us]. The MG90S kicks for a moment as its power comes on; a surface
+    # Where a servo sits when its power comes on (the PCB's saved neutral, its N command), if not at 0 deg (flush),
+    # surface -> pulse [us]. A watchdog trip sends every surface flush (0 deg, the W command), not here. The MG90S kicks for a moment as its power comes on; a surface
     # parked against a stop at flush jams on that kick and collapses the servo supply. Running, 0 deg is still flush.
     #  8-11, all four splitters: parked nearly fully open, 50 us short of the open stop (6 Dec 2026): at 1500 us their
     #     kick hit the closed stop, and at 1000 / 2000 us it still sometimes did. The left ones (9, 11) are mirrored.

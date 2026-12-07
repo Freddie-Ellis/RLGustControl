@@ -1,9 +1,11 @@
 """The Data tab's queries: any parquet dataset under runs/ as a table to read, filter, sort, colour and plot.
 
-A dataset is one .parquet file (a run's segments.parquet, a day's runs.parquet, ...) or a folder of part files (a
-recording stream: data/continuous/<session>/tick/, ...), read as one table. Filters and highlights are SQL conditions
-on its columns, as after WHERE: `run = 'B13' AND steady`, `q > 100`, `abs(fz) > 20`, `tap_04 IS NULL`. Everything is
-read lazily, so only the rows and columns asked for are loaded: at most max_rows rows, after the filter and the sort.
+A dataset is one .parquet file (a run's segments.parquet, a day's runs.parquet, ...) or a recording: one device's
+stream for one recording session (data/continuous/<session>/daq/, ...), saved as chunk files a few seconds long
+(part-00000.parquet, ...) and read as one table. Rows are picked with simple filters (`Filters`: a run, a phase,
+steady holds only, conditions like fz > 40), turned into an SQL condition here; an SQL condition can also be typed
+(as after WHERE: `run = 'B13' AND steady`, `abs(fz) > 20`). Everything is read lazily, so only the rows and columns
+asked for are loaded: at most max_rows rows, after the filter and the sort.
 """
 
 from dataclasses import dataclass
@@ -14,10 +16,31 @@ import polars as pl
 from numpy.typing import NDArray
 
 from src.config import CONFIG
+from src.hw.tunnel.day import run_order
 
 DATA_ROOT: Path = CONFIG.runs_dir
 MAX_ROWS: int = 200_000  # rows loaded into the table at most (the Data tab can change it)
 PART_PREFIX: str = "part-"  # a recording stream's chunk files: their folder is the dataset
+STREAM_NAMES: dict[str, str] = {"tick": "100 Hz summary (tick)", "daq": "load cell (daq)", "taps": "pressure frames (taps)",
+                                "pcb": "servo pulses (pcb)", "stand": "alpha stand (stand)"}
+OPERATORS: tuple[str, ...] = ("=", "≠", ">", "≥", "<", "≤", "contains", "is empty", "is not empty")
+ANY: str = "(any)"
+
+
+@dataclass(frozen=True)
+class Condition:
+    column: str
+    operator: str  # one of OPERATORS
+    value: str  # as typed; ignored by "is empty" / "is not empty"
+
+
+@dataclass(frozen=True)
+class Filters:
+    run: str = ANY  # a run ID, or ANY
+    phase: str = ANY  # a phase (hold, settle, ...), or ANY
+    steady_only: bool = False
+    conditions: tuple[Condition, ...] = ()
+    sql: str = ""  # an extra SQL condition, typed
 
 
 @dataclass(frozen=True)
@@ -35,6 +58,81 @@ def datasets(root: Path = DATA_ROOT) -> list[Path]:
     """Every dataset under `root`: each .parquet file, and each folder of part files (once), sorted."""
     found = {p.parent if p.name.startswith(PART_PREFIX) else p for p in root.rglob("*.parquet")}
     return sorted(found)
+
+
+def label(path: Path, root: Path = DATA_ROOT) -> str:
+    """A dataset's name for the list: its day, what it is, and the file or stream, e.g. "windtunnel/test · recording
+    20261207-140017 · load cell (daq)" or "windtunnel/test · A2 · segments"."""
+    parts = path.relative_to(root).parts if path.is_relative_to(root) else path.parts
+    if "continuous" in parts:
+        i = parts.index("continuous")
+        day = "/".join(parts[:i - 1]) if i >= 1 and parts[i - 1] == "data" else "/".join(parts[:i])
+        session, stream = (parts[i + 1:] + ("", ""))[:2]
+        return f"{day} · recording {session} · {STREAM_NAMES.get(stream, stream)}"
+    if "data" in parts:
+        i = parts.index("data")
+        return " · ".join(["/".join(parts[:i]), *[p.removesuffix(".parquet") for p in parts[i + 1:]]])
+    return " · ".join(p.removesuffix(".parquet") for p in parts)
+
+
+def values(path: Path, column: str) -> list[str]:
+    """The distinct values of a column (runs in plan order), for picking one; [] if the dataset has no such column."""
+    lazy = scan(path)
+    if column not in lazy.collect_schema():
+        return []
+    found = lazy.select(pl.col(column).cast(pl.String).unique().drop_nulls()).collect().to_series().to_list()
+    return sorted(found, key=run_order)
+
+
+def _quoted(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _condition(c: Condition, schema: pl.Schema) -> str:
+    """One condition as SQL. Numbers compare as numbers on numeric columns, everything else as text."""
+    column = f'"{c.column}"'
+    if c.operator == "is empty":
+        return f"{column} IS NULL"
+    if c.operator == "is not empty":
+        return f"{column} IS NOT NULL"
+    dtype = schema.get(c.column)
+    numeric = dtype is not None and (dtype.is_numeric() or dtype == pl.Boolean)
+    if c.operator == "contains":
+        return f"CAST({column} AS VARCHAR) LIKE {_quoted('%' + c.value + '%')}"
+    value = c.value.strip()
+    if numeric and dtype == pl.Boolean:
+        value = "TRUE" if value.lower() in ("1", "true", "yes", "y") else "FALSE"
+    elif numeric:
+        float(value)  # raises ValueError with the value in it: a number was needed
+    else:
+        value = _quoted(value)
+    sql_operator = {"≠": "!=", "≥": ">=", "≤": "<="}.get(c.operator, c.operator)
+    return f"{column} {sql_operator} {value}"
+
+
+def where(path: Path, filters: Filters) -> str:
+    """The filters as one SQL condition on the dataset's columns ("" if none). Raises ValueError on a condition that
+    cannot be read (a number expected, a column it does not have)."""
+    schema = scan(path).collect_schema()
+    parts = []
+    if filters.run != ANY and "run" in schema:
+        parts.append(f'"run" = {_quoted(filters.run)}')
+    if filters.phase != ANY and "phase" in schema:
+        parts.append(f'"phase" = {_quoted(filters.phase)}')
+    if filters.steady_only and "steady" in schema:
+        parts.append('"steady"')
+    for c in filters.conditions:
+        if not c.column:
+            continue
+        if c.column not in schema:
+            raise ValueError(f"no column {c.column!r} in this dataset")
+        try:
+            parts.append(_condition(c, schema))
+        except ValueError as error:
+            raise ValueError(f"{c.column} {c.operator}: needs a number ({error})") from error
+    if filters.sql.strip():
+        parts.append(f"({filters.sql})")
+    return " AND ".join(parts)
 
 
 def scan(path: Path) -> pl.LazyFrame:

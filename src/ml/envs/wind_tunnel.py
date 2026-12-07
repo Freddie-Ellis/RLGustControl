@@ -13,7 +13,7 @@ knows about time.
 
     obs        = [targets of the tracked loads (normalised), ~50 taps as Cp, surface commands now in effect]
                  what the deployed actor has
-    action     = one value in [-1, 1] per surface, mapped onto its travel (CONFIG.rig)
+    action     = one value in [-1, 1] per surface, mapped onto its travel (CONFIG.rig, capped to travel_limit_deg)
     privileged = [C_L, C_m, C_l (each over LOAD_SCALES)]                  critic only (the load cell)
 
 Tracking: `tracking` names the loads the controller holds at a target, any mix of `LOADS`, each with the scale its
@@ -39,6 +39,7 @@ A safety trip ends the episode (`terminated`): the surfaces go to neutral and st
 
 import time
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Any, Literal
 
 import torch
@@ -50,6 +51,7 @@ from src.hw.clock import FixedRateClock
 from src.hw.io import TunnelIO
 from src.hw.mock import MockTunnelIO, MockTunnelParams
 from src.hw.safety import SafetyLayer, SafetyParams
+from src.hw.tunnel.rig_io import RigIOParams
 from src.ml.envs.base import Env, EnvSpec, Trace
 from src.ml.envs.rewards import tracking_reward
 
@@ -96,9 +98,14 @@ class LoadTarget(BaseModel):
 class WindTunnelParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    io: Literal["mock"] = "mock"  # the real DAQ/servo backend gets added here in Phase 4
+    # "mock": the simulated rig (src/hw/mock.py, `mock` below); "rig": the real one in the tunnel
+    # (src/hw/tunnel/rig_io.py, `rig_io` below: its ports, q and alpha)
+    io: Literal["mock", "rig"] = "mock"
     # Taps, surfaces, their travel and the calibration. Defined once, in src/config.py; this is the run's copy.
     rig: RigParams = Field(default_factory=lambda: CONFIG.rig.model_copy())
+    # What the policy may do: every surface's travel capped to +-this [deg] (splitters 0..this), inside the rig's own;
+    # None: the rig's whole travel. The rig itself (servo limits, calibration) is unchanged: see control_rig.
+    travel_limit_deg: float | None = Field(default=None, gt=0)
     settle_s: float = 0.5  # wait with the surfaces at neutral before the episode starts
     # Reward: the loads held at a target (any of LOADS; see the module docstring), and the action costs.
     tracking: dict[LoadName, LoadTarget] = Field(default_factory=lambda: {"C_m": LoadTarget(scale=0.03)})
@@ -114,6 +121,7 @@ class WindTunnelParams(BaseModel):
     trip_penalty: float = 100.0
     safety: SafetyParams = SafetyParams()
     mock: MockTunnelParams = MockTunnelParams()
+    rig_io: RigIOParams = RigIOParams()
 
     @model_validator(mode="after")
     def _something_tracked(self) -> WindTunnelParams:
@@ -165,6 +173,17 @@ class WindTunnelParams(BaseModel):
         if "mock" in data:
             data["mock"] = mock
         return data
+
+    @cached_property
+    def control_rig(self) -> RigParams:
+        """The rig as the policy drives it: its travel capped to travel_limit_deg. Actions map onto this one's travel
+        (to_deg, neutral_action). Not validated as a rig: its power-up pulses may lie outside the capped travel."""
+        if self.travel_limit_deg is None:
+            return self.rig
+        limit = self.travel_limit_deg
+        lower, upper = self.rig.travel_deg()
+        capped = {k: (max(lo, -limit), min(hi, limit)) for k, (lo, hi) in enumerate(zip(lower, upper, strict=True))}
+        return self.rig.model_copy(update={"surface_travel_deg": capped})
 
     @property
     def tracked(self) -> tuple[LoadName, ...]:
@@ -230,7 +249,7 @@ class WindTunnelEnv(Env):
         # make_policy) must never start the rig.
         self.io: TunnelIO | None = None
         self.clock = FixedRateClock(spec.dt)
-        self.safety = SafetyLayer(params.safety, n_surfaces, spec.dt, neutral=params.rig.neutral_action)
+        self.safety = SafetyLayer(params.safety, n_surfaces, spec.dt, neutral=params.control_rig.neutral_action)
 
         self.taps = torch.zeros(n_taps)  # Cp of the last tick
         # Dynamic pressure [Pa] and angle of attack [deg] of the last tick: for non-dimensionalising only, never observed
@@ -256,6 +275,10 @@ class WindTunnelEnv(Env):
         match self.params.io:
             case "mock":
                 return MockTunnelIO(self.params.rig, self.params.mock)
+            case "rig":
+                from src.hw.tunnel.rig_io import RigTunnelIO  # opens the serial ports and the DAQ
+
+                return RigTunnelIO(self.params.rig_io)
 
     def _read(self) -> bool:
         """Average the samples since the last tick into one reading. Keeps the old one if none arrived.
@@ -304,7 +327,7 @@ class WindTunnelEnv(Env):
 
     def _neutral(self) -> Tensor:
         """The normalised command that holds every surface at 0 deg."""
-        return self.params.rig.neutral_action
+        return self.params.control_rig.neutral_action
 
     def zero_action(self, obs: Tensor) -> Tensor:
         """Uncontrolled baseline: every surface at neutral, which is not action 0 when the travel is one-sided."""
@@ -341,7 +364,7 @@ class WindTunnelEnv(Env):
         was_tripped = self.safety.tripped
         applied = self.safety.apply(action[0])  # 1. safe command, now
         self.u = applied
-        self.io.write_surfaces(p.rig.to_deg(applied))
+        self.io.write_surfaces(p.control_rig.to_deg(applied))
         self.clock.wait()  # 2. one control period passes in real time
         readings_finite = self._read()  # 3. what happened meanwhile
         self.safety.check(float(self.cm), readings_finite)  # 4. too much moment or a dead sensor -> neutral
@@ -358,7 +381,8 @@ class WindTunnelEnv(Env):
         # The reward is for the command that was applied during this step, against the targets in force during it,
         # whatever happens to either next. Effort and rate are counted in deflection from neutral, so holding the
         # surfaces flush costs nothing.
-        deflection, prev_deflection = p.rig.deflection_fraction(applied), p.rig.deflection_fraction(prev_u)
+        rig = p.control_rig
+        deflection, prev_deflection = rig.deflection_fraction(applied), rig.deflection_fraction(prev_u)
         error = (self.coeffs[self._tracked_cols] - self.target) / self._scale
         reward = tracking_reward(
             error.unsqueeze(0), self._weight, deflection.unsqueeze(0), prev_deflection.unsqueeze(0),

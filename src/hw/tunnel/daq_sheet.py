@@ -229,7 +229,9 @@ TIMING: dict[str, dict[str, str]] = {
 RUN_METADATA: dict[str, dict[str, str]] = {
     "TODO: the real recorder (what writes these files) is not written yet; Phase 4 adds the real IO backend "
     "(WindTunnelParams.io only has 'mock').": {
-        "A": "The recorder is src/hw/tunnel/recorder.py: data/<run>/meta.json per run, layout in src/hw/tunnel/day.py",
+        "A": "The recorder is src/hw/tunnel/recorder.py: data/<run>/meta.json per run, layout in src/hw/tunnel/day.py. "
+             "RL sessions drive the rig through src/hw/tunnel/rig_io.py (WindTunnelParams.io = 'rig') and record raw "
+             "to data/rl/<session>/",
     },
 }
 

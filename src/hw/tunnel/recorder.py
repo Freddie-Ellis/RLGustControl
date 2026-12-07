@@ -111,11 +111,12 @@ TICK_SCHEMA: dict[str, Any] = {
 class ChunkWriter:
     """Collects rows per stream and writes them as part-NNNNN.parquet every FLUSH_S, on its own thread."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, streams: tuple[str, ...] = STREAMS) -> None:
         self.folder = folder
-        self._frames: dict[str, list[tuple[pl.DataFrame, dict[str, Any]]]] = {s: [] for s in STREAMS}
+        self.streams = streams
+        self._frames: dict[str, list[tuple[pl.DataFrame, dict[str, Any]]]] = {s: [] for s in streams}
         self._ticks: list[dict[str, Any]] = []
-        self._parts: dict[str, int] = dict.fromkeys(STREAMS, 0)
+        self._parts: dict[str, int] = dict.fromkeys(streams, 0)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.error: str | None = None
@@ -137,13 +138,13 @@ class ChunkWriter:
 
     def flush(self) -> None:
         with self._lock:
-            frames, self._frames = self._frames, {s: [] for s in STREAMS}
+            frames, self._frames = self._frames, {s: [] for s in self.streams}
             ticks, self._ticks = self._ticks, []
         tables = {stream: [frame.with_columns(pl.lit(conditions[c], dtype).alias(c) for c, dtype in CONDITION_SCHEMA.items())
                            for frame, conditions in parts]
                   for stream, parts in frames.items()}
         if ticks:
-            tables["tick"].append(pl.DataFrame(ticks, schema=TICK_SCHEMA, orient="row"))
+            tables.setdefault("tick", []).append(pl.DataFrame(ticks, schema=TICK_SCHEMA, orient="row"))
         for stream, parts in tables.items():
             if not parts:
                 continue

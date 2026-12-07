@@ -1,0 +1,57 @@
+# SAC in the real wind tunnel: the actor on the tunnel laptop drives the rig (src/hw/tunnel/rig_io.py), the learner
+# trains on the HPC (or the laptop), the sync carries episodes and weights between them (src/ml/distributed/).
+#
+# Before starting the actor: stop recording in the Wind Tunnel tab (the actor opens the PCB, DAQ and stand itself),
+# taps zeroed wind off, and with the NI DAQ the day's daq.json filled in and a load cell tare taken. The rig refuses
+# to open otherwise and says what is missing. Each RL session's raw data goes to <day>/data/rl/<session>/.
+name = "sac_tunnel"
+seed = 0
+
+[env]
+kind = "wind_tunnel"
+
+[env.spec]
+dt = 0.01  # 100 Hz control loop, in real time
+horizon = 500  # 5 s episodes
+history_len = 1
+
+[env.params]
+io = "rig"
+settle_s = 0.5  # surfaces flush this long before each episode
+# Every surface's travel for the policy: +-this (splitters 0..this), inside the rig's own. Small, so that random
+# warmup actions at 100 Hz stay gentle on the servos and the model.
+travel_limit_deg = 20.0
+action_cost = 0.05
+rate_cost = 0.05
+trip_penalty = 100.0
+
+[env.params.tracking.C_m]
+scale = 0.03            # TODO: measure from baseline episodes (the rms of C_m with the surfaces flush)
+target = [0.0, 0.0]
+
+[env.params.safety]
+max_rate = 20.0  # normalised command per second: full travel (-1 -> 1) in 0.1 s at the fastest
+cm_trip = 0.3    # TODO: from the open-loop runs' C_m range at this alpha; |C_m| above it: flush, episode over
+
+# The rig: its ports, and what the tunnel does not give it live.
+[env.params.rig_io]
+pcb = "COM10"
+daq = "NI USB-6251"     # "mock" for a bench test without the load cell (its loads are simulated)
+stand = "off"           # the stand's port (e.g. "COM5") to read alpha from it; "off": alpha_deg is the model's alpha
+q_pa = 240.0            # TODO: the tunnel's q at the speed it runs at [Pa] (about 20 m/s); no live q from the tunnel
+alpha_deg = 10.0        # TODO: the alpha it runs at (the stand is moved there first if it is connected)
+# day = "runs/windtunnel/08-12-2026"   # the day folder (default: today's)
+
+[policy]
+hidden = 256
+
+[algo]
+iterations = 20
+n_envs = 1
+warmup_transitions = 1000  # 10 s of random actions before the first weights
+batch_size = 256
+updates_per_step = 1
+
+[distributed]
+eval_every = 10
+baseline_every = 10  # the episode before each eval holds the surfaces flush: the uncontrolled C_m

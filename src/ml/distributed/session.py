@@ -197,9 +197,9 @@ class SessionReader:
             taps = newest[:, : self._n_taps]
             applied = newest[:, self._n_taps:]
         params = self.cfg.env.params if self.cfg else None
-        deflection = (params.rig.to_deg(applied) if isinstance(params, WindTunnelParams) and applied is not None
+        deflection = (params.control_rig.to_deg(applied) if isinstance(params, WindTunnelParams) and applied is not None
                       else None)
-        requested = params.rig.to_deg(act) if isinstance(params, WindTunnelParams) else None
+        requested = params.control_rig.to_deg(act) if isinstance(params, WindTunnelParams) else None
         # The env records each tracked load and its error after every step; the target is the difference.
         extras = frame_extras(frame)
         loads = {name: extras[name][::n] for name in self.tracking() if name in extras}

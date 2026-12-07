@@ -5,7 +5,7 @@ recording in the Wind Tunnel tab before starting the actor (each opens the seria
     taps     the PCB's pressure frames through the day's tap map and wind-off zero (taps.py), in Pa. A tap whose
              channel reads off-scale (broken transducer) is given as 0 Pa: the policy always sees a number there
     loads    the NI DAQ's bridge volts through the day's load cell calibration and tare (loadcell.py), in model axes
-             about the moment reference point; the mock DAQ (for a bench test) gives its loads directly
+             moments about the load cell's centre; the mock DAQ (for a bench test) gives its loads directly
     q        typed in (RigIOParams.q_pa: the tunnel's set speed), or the DAQ's q input if one is wired in (q_pa None)
     alpha    the stand's angle plus the day's alpha offset; with the stand off, RigIOParams.alpha_deg
     commands every control tick to the PCB in degrees (CONFIG.rig's servo calibration). The PCB's own watchdog sends

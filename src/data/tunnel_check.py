@@ -153,12 +153,11 @@ def check_run(paths: DayPaths, run: str) -> RunCheck:
 
 
 def _loadcell_check(m: dict[str, Any]) -> Check:
-    """The run's loads could be worked out: the day's setup had the calibration and centre, and a tare was in use
+    """The run's loads could be worked out: the day's setup had the calibration, and a tare was in use
     (taken before the run; ZERO_MAX_AGE_MIN old at most, as the bridges drift too)."""
     loadcell = m.get("loadcell") or {}
     setup, tare = loadcell.get("setup") or {}, loadcell.get("tare")
-    missing = [what for what, ok in (("the calibration matrix", setup.get("calibration")),
-                                     ("the load cell's centre", setup.get("centre_m")), ("a tare", tare)) if not ok]
+    missing = [what for what, ok in (("the calibration matrix", setup.get("calibration")), ("a tare", tare)) if not ok]
     if missing:
         return Check("Load cell tare", False, f"no loads: {', '.join(missing)} (daq.json, a tare run; the volts are "
                                               "kept: work them out after)")

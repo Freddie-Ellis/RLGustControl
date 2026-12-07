@@ -76,8 +76,8 @@ LOAD_CELL = {
         "resolution": "16-bit",
         "sample rate": "1000 per input (daq.json rate_hz), hardware-timed",
         "saved at": "every sample, raw volts (daq/*.parquet lc_0..lc_5); per tick: their means, the tared loads in "
-                    "model axes about the moment reference point (fx..mz) and the coefficients (C_L..C_n)",
-        "calibration": "TODO: the 6x6 matrix from the certificate, the axes (push the model), the load cell's centre, "
+                    "model axes, moments about the load cell's centre (fx..mz) and the coefficients (C_L..C_n)",
+        "calibration": "TODO: the 6x6 matrix from the certificate, the axes (push the model), "
                        "the alpha offset: <day>/daq.json. Wind-off tare against alpha from a tare run",
         "code": "src/hw/tunnel/devices.py NiDaq -> src/hw/tunnel/loadcell.py",
     } for k in range(6)
@@ -221,7 +221,9 @@ TIMING: dict[str, dict[str, str]] = {
     },
     "Actuator delay": {"F": "Board guide: a command lands within one 20 ms PWM frame. TODO: measure (run A4, filmed in slow motion)"},
     "Servo lag (time constant)": {
-        "F": "Board guide: MG90S about 0.09 s per 60 deg at 5 V, a 10 deg step about 15 ms. TODO: measure (run A4, filmed in slow motion)",
+        "F": "Board guide: MG90S about 0.09 s per 60 deg at 5 V, a 10 deg step about 15 ms. Measured 7 Dec 2026, "
+             "unloaded (wind off): wingtip from its max (75 deg) to flush in 0.35 s, about 215 deg/s average; assumed for every surface "
+             "(the others not timed). Wind-on: run A4, if filmed",
     },
     "Watchdog timeout": {"B": "0.2", "D": "in PCB firmware", "E": "src/hw/pcb/pcb.ino WATCHDOG_MS",
                          "F": "No U command for 200 ms -> neutral. The recorder sends one every 10 ms"},

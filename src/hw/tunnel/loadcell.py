@@ -1,4 +1,4 @@
-"""The 6-axis load cell: its DAQ setup, its calibration to loads at the moment reference point, its wind-off tares,
+"""The 6-axis load cell: its DAQ setup, its calibration to loads about its own centre, its wind-off tares,
 and the coefficients.
 
 The load cell is under the model and turns with it, so it measures in the model's (body) axes, and the model's own
@@ -8,14 +8,16 @@ output order Fx, Fy, Fz, Mx, My, Mz):
     F_cell = C (V - V_tare(alpha))          C the 6x6 calibration matrix [N, N m per V], from the certificate;
                                             V_tare the wind-off reading at that alpha (a tare run, interpolated)
     F = R F_cell[0:3]                       R turns the load cell's axes into the model's (CFD axes: x aft, y right,
-    M = R F_cell[3:6] + (r_cell - r_ref) x F    z up); the moments moved from the load cell's centre to the moment
-                                            reference point CONFIG.rig.moment_ref_m
+    M = R F_cell[3:6]                           z up). The moments stay about the load cell's own centre (its
+                                            measurement origin): every tunnel moment and moment coefficient is about
+                                            it. Moving them to the CFD's reference point (CONFIG.rig.moment_ref_m)
+                                            is for post-processing, once the load cell's position is known
 
 then lift and drag [N], across and along the freestream at the model's alpha (the stand's plus
 DaqSetup.alpha_offset_deg) (`freestream`, no q needed), and the coefficients as the CFD defines them (`coefficients`):
 forces over q S, pitch over q S c, roll and yaw over q S b.
 
-Everything only known on the day (which input each bridge is on, C, R, the load cell's centre, the alpha offset, the q
+Everything only known on the day (which input each bridge is on, C, R, the alpha offset, the q
 signal) is in <day>/daq.json (DaqSetup), written with its defaults the first time it is read, to fill in by hand. The
 raw volts are always recorded (daq stream lc_0 .. lc_5), so every number here can be redone afterwards.
 
@@ -49,7 +51,7 @@ from src.ml.atomic import atomic_write_text
 
 N_BRIDGES: int = 6
 BRIDGE_COLUMNS: list[str] = [f"lc_{k}" for k in range(N_BRIDGES)]  # raw volts of each output, the load cell's order
-LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]  # model axes, about the moment reference point
+LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]  # model axes, moments about the load cell's centre
 FREESTREAM_COLUMNS: list[str] = ["lift", "drag"]  # [N], across and along the freestream: no q needed
 COEFFICIENT_COLUMNS: list[str] = ["C_L", "C_D", "C_Y", "C_l", "C_m", "C_n"]  # as src/cfd/solve_report.py defines them
 ABORT_FRACTION: float = 0.8  # the Safety tab: abort above 80 % of the load cell's rating on any axis
@@ -77,17 +79,17 @@ class DaqSetup(BaseModel):
     axes: list[list[float]] = Field(
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         description="TODO: R, the load cell's axes in the model's (x aft, y right, z up): push the model to find it")
-    centre_m: list[float] | None = Field(
-        None, description="TODO: the load cell's centre in the CFD frame [m] (x aft of the CFD origin, y right, z up)")
-    alpha_offset_deg: float = Field(0.0, description="TODO: the model's alpha minus the stand's, by inclinometer")
+    alpha_offset_deg: float = Field(0.0, description="the model's alpha minus the stand's. 0 assumed: not measured "
+                                                     "(no inclinometer, 8 Dec 2026); correct alpha in post-processing "
+                                                     "if it is found later")
     rating: list[float] | None = Field(
         None, description="TODO: the load cell's rated range of each output, Fx, Fy, Fz [N], Mx, My, Mz [N m], from its "
                           "datasheet: the live plots draw it and the abort level (ABORT_FRACTION of it)")
 
     @property
     def calibrated(self) -> bool:
-        """Whether loads can be worked out: the matrix and the load cell's centre are known."""
-        return self.calibration is not None and self.centre_m is not None
+        """Whether loads can be worked out: the matrix is known."""
+        return self.calibration is not None
 
 
 def load_setup(paths: DayPaths) -> DaqSetup:
@@ -105,8 +107,8 @@ def read_setup(paths: DayPaths) -> DaqSetup:
 
 def rating_use(loads: NDArray[np.float64], rating: list[float]) -> NDArray[np.float64]:
     """Each load (6: Fx .. Mz) as a fraction of its rating; NaN where the load is unknown.
-    The loads here are in model axes about the moment reference point, the rating is about the load cell's own axes
-    and centre: close while the axes line up and the reference point is near the load cell's centre."""
+    The loads are in model axes about the load cell's centre, the rating in its own axes: the same while they line
+    up."""
     return np.abs(loads) / np.asarray(rating, dtype=np.float64)
 
 
@@ -153,20 +155,17 @@ def tare_from_run(paths: DayPaths, run: str) -> Tare:
 
 
 class LoadCell:
-    """Volts -> loads at the moment reference point, in model axes (see the module docstring)."""
+    """Volts -> loads in model axes, moments about the load cell's centre (see the module docstring)."""
 
     def __init__(self, setup: DaqSetup, tare: Tare | None, rig: RigParams = CONFIG.rig) -> None:
         self.setup, self.tare, self.rig = setup, tare, rig
         self._c = None if setup.calibration is None else np.asarray(setup.calibration, dtype=np.float64)
         self._r = np.asarray(setup.axes, dtype=np.float64)
-        self._arm = None if setup.centre_m is None else (
-            np.asarray(setup.centre_m, dtype=np.float64) - np.asarray(rig.moment_ref_m, dtype=np.float64))
 
     @property
     def ready(self) -> str:
         """"" when loads can be worked out, else what is missing."""
         missing = ([] if self._c is not None else ["the calibration matrix"]) + \
-                  ([] if self._arm is not None else ["the load cell's centre"]) + \
                   ([] if self.tare is not None else ["a wind-off tare"])
         return "" if not missing else f"no loads yet: {', '.join(missing)} (daq.json, or a tare run)"
 
@@ -176,12 +175,10 @@ class LoadCell:
     def loads(self, volts: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64] | None:
         """The six loads (n, 6: Fx, Fy, Fz [N], Mx, My, Mz [N m]) from the bridges' volts (n, N_BRIDGES) at the
         model's alpha (n,; NaN if unknown), or None if not ready."""
-        if self._c is None or self._arm is None or self.tare is None:
+        if self._c is None or self.tare is None:
             return None
         cell = (volts - self.tare.at(alpha_deg)) @ self._c.T
-        force = cell[:, :3] @ self._r.T
-        moment = cell[:, 3:] @ self._r.T + np.cross(self._arm, force)
-        return np.hstack([force, moment])
+        return np.hstack([cell[:, :3] @ self._r.T, cell[:, 3:] @ self._r.T])
 
 
 def freestream(loads: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -194,7 +191,7 @@ def freestream(loads: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> ND
 
 def coefficients(loads: NDArray[np.float64], q_pa: NDArray[np.float64], alpha_deg: NDArray[np.float64],
                  rig: RigParams = CONFIG.rig) -> NDArray[np.float64]:
-    """The loads (n, 6: Fx, Fy, Fz, Mx, My, Mz in model axes about the moment reference point) at dynamic pressure q
+    """The loads (n, 6: Fx, Fy, Fz, Mx, My, Mz in model axes, moments about the load cell's centre) at dynamic pressure q
     (n,) and the model's alpha (n,) -> C_L, C_D, C_Y, C_l, C_m, C_n (n, 6), as src/cfd/solve_report.py and
     src/ml/envs/wind_tunnel.py load_coefficients define them; positive roll is right wing down, yaw nose right. NaN
     where q is below MIN_Q_PA (wind off: noise over nothing)."""

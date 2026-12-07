@@ -85,7 +85,8 @@ class RigParams(BaseModel):
     mac: float = 0.32735  # mean aerodynamic chord c [m], for the pitching moment
     span: float = 0.65  # wing span b [m], for the rolling and yawing moments
     # The moment reference point in the CFD frame (x aft from the CFD origin, y right, z up) [m]: the aerodynamic
-    # centre on the wing's mid-plane. The load cell's moments are moved here (src/hw/tunnel/loadcell.py)
+    # centre on the wing's mid-plane. The CFD's moments are about it; the tunnel's stay about the load cell's centre
+    # (src/hw/tunnel/loadcell.py), moved here in post-processing to compare
     moment_ref_m: tuple[float, float, float] = (0.23532, 0.0, -0.01233)
 
     @model_validator(mode="before")

@@ -224,7 +224,7 @@ class TunnelTab(QWidget):
         self.p_cmd.legend.setColumnCount(2)  # twelve surfaces: two short columns of six (set before they are added)
         self.cmd_curves = [self.p_cmd.plot(pen=series_pen(k), name=names[k].replace("_flap", ""))  # short: it fits
                            for k in range(CONFIG.rig.n_surfaces)]
-        # model axes about the moment reference point; lift and drag across and along the freestream (dashed)
+        # model axes, moments about the load cell's centre; lift and drag across and along the freestream (dashed)
         self.load_curves = {
             **{c: self.p_force.plot(pen=series_pen(k), name=c) for k, c in enumerate(("fx", "fy", "fz"))},
             "lift": self.p_force.plot(pen=series_pen(6, 2, dashed=True), name="lift"),

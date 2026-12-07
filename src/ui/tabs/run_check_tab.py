@@ -18,8 +18,8 @@ Either way, drag the band on the strip, or its edges, to pick the stretch the pl
 it is let go, not while it moves (zooming a plot moves the band). Double click the strip to go back to the whole run
 or day. Scroll on the strip to zoom it (a busy stretch of the day, to read its run labels). Below, two pages: Run
 (alpha and its target; the surface commands; the pulses the PCB really output; the
-load cell's forces (with lift and drag) and its moments, on axes of their own (tared, in model axes about the moment
-reference point); the coefficients; the median tap; the control
+load cell's forces (with lift and drag) and its moments, on axes of their own (tared, in model axes, moments about the
+load cell's centre); the coefficients; the median tap; the control
 tick's lateness) and Taps (every tap on its own, run_taps_view.py). A plot with
 nothing recorded says so.
 

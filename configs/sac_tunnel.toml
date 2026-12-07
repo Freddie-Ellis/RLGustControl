@@ -30,8 +30,12 @@ scale = 0.03            # TODO: measure from baseline episodes (the rms of C_m w
 target = [0.0, 0.0]
 
 [env.params.safety]
-max_rate = 20.0  # normalised command per second: full travel (-1 -> 1) in 0.1 s at the fastest
-cm_trip = 0.3    # TODO: from the open-loop runs' C_m range at this alpha; |C_m| above it: flush, episode over
+# normalised command per second (1 unit = 20 deg at travel_limit_deg = 20): the servos' measured ~215 deg/s (a
+# wingtip, unloaded, 7 Dec 2026; assumed for all), so the policy never asks for more than they can do
+max_rate = 10.0
+# |C_m| above it: flush, episode over. C_m is about the load cell's centre; its My rating is 1 N m (Mini40 SI-20-1),
+# C_m = 0.075 at 240 Pa, so 0.06 trips at about 80 % of it. Scale it with q: 0.06 * 240 / q_pa
+cm_trip = 0.06
 
 # The rig: its ports, and what the tunnel does not give it live.
 [env.params.rig_io]

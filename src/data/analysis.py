@@ -1,0 +1,142 @@
+"""What the Analysis tab plots: any recorded runs of a tunnel day as one table, from one of SOURCES.
+
+    tick     every 100 Hz tick of each run (alpha, commands, q, loads, coefficients, tap pressures, ...), with the
+             post-processed loads (src/hw/tunnel/postpro.py: the tunnel log's q, the time-blended tare) and tap
+             pressures (one sign convention for every run) in place of the live ones wherever a run has them
+             (data/<run>/loads_tick.parquet, taps_tick.parquet), and the tunnel log's columns
+    steady   one row per steady hold (data/steady_coefficients.parquet, from postpro): polars, coefficient curves
+    daq      the load cell's raw volts at the DAQ's full rate (1 kHz)
+
+Every table has a `run` column; the time sources also t_run, seconds from the run's start (the natural x). The
+per-surface columns are named by surface (cmd_00 -> cmd_wingtip_r; also target_ and deg_), and a surface stuck
+that day (<day>/stuck_surfaces.json, postpro.apply_stuck) reads as the angle it held.
+
+`contour_grid` puts scattered points (x, y, z: a coefficient against alpha and a deflection, say) on a grid for a 2D
+contour: a Gaussian-weighted mean of the points near each cell, and empty where no point is near (nothing is made up
+away from the data).
+"""
+
+import re
+
+import numpy as np
+import polars as pl
+
+from src.config import CONFIG
+from src.data.tunnel import meta, run_stream
+from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.postpro import STEADY_FILE, TAPS_FILE, apply_stuck, read_flags, read_stuck
+
+SOURCES: dict[str, str] = {
+    "tick": "per tick, 100 Hz (post-processed loads where the run has them)",
+    "steady": "steady holds (post-processed: run postpro first)",
+    "daq": "load cell volts, full rate",
+}
+TIME: str = "t_run"  # seconds from the run's start
+POST_FILE: str = "loads_tick.parquet"  # a run's post-processed loads (in data/<run>/)
+CONTOUR_CELLS: int = 80  # contour_grid: cells along each axis
+CONTOUR_MAX_POINTS: int = 3000  # ... more than this are averaged in bins first (memory: cells^2 x points)
+CONTOUR_REACH: float = 0.08  # ... a cell is filled only if a point is within this share of each axis's span
+GAP_S: float = 0.25  # a line over time breaks where consecutive points are further apart than this (a real gap)
+
+
+def load(paths: DayPaths, source: str, runs: list[str], steady_only: bool = False) -> pl.DataFrame:
+    """The runs' rows from `source` as one table (columns a run lacks are null); `steady_only` keeps the steady hold
+    rows of the time sources."""
+    if source == "steady":
+        file = paths.data_dir / STEADY_FILE
+        if not file.is_file():
+            return pl.DataFrame()
+        return _named(pl.read_parquet(file).filter(pl.col("run").is_in(runs)))
+    frames = [_run_rows(paths, source, run, steady_only) for run in runs]
+    frames = [f for f in frames if f.height]
+    if not frames:
+        return pl.DataFrame()
+    return _named(apply_stuck(pl.concat(frames, how="diagonal_relaxed"), read_stuck(paths)))
+
+
+def _named(frame: pl.DataFrame) -> pl.DataFrame:
+    """cmd_00, target_00, deg_00 ... named by surface: cmd_wingtip_r, ..."""
+    names = CONFIG.rig.surface_names
+    rename = {}
+    for c in frame.columns:
+        match = re.fullmatch(r"(cmd|target|deg)_(\d\d)", c)
+        if match and int(match.group(2)) < len(names):
+            rename[c] = f"{match.group(1)}_{names[int(match.group(2))]}"
+    return frame.rename(rename)
+
+
+def _run_rows(paths: DayPaths, source: str, run: str, steady_only: bool) -> pl.DataFrame:
+    m = meta(paths, run)
+    rows = run_stream(paths, run, source, margin_s=0.0).collect()
+    if steady_only and "steady" in rows.columns:
+        rows = rows.filter(pl.col("steady"))
+    if rows.is_empty():
+        return rows
+    if source == "tick":  # the post-processed loads and tap pressures replace the live ones
+        for post in (paths.run_dir(run) / POST_FILE, paths.run_dir(run) / TAPS_FILE):
+            if post.is_file():
+                fixed = pl.read_parquet(post)
+                rows = rows.drop([c for c in fixed.columns if c != "t" and c in rows.columns]).join(fixed, on="t",
+                                                                                                     how="left")
+    return rows.with_columns(run=pl.lit(run), t_run=pl.col("t") - float(m["t_start"]))  # type: ignore[arg-type]
+
+
+def numeric_columns(frame: pl.DataFrame) -> list[str]:
+    """The columns that can go on an axis, the time first."""
+    columns = [c for c, dtype in frame.schema.items() if dtype.is_numeric() or dtype == pl.Boolean]
+    return sorted(columns, key=lambda c: (c != TIME, c not in ("t", "alpha", "alpha_model"), columns.index(c)))
+
+
+def xy(frame: pl.DataFrame, x: str, y: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One run's (x, y) where both are known, in x order for time, and `joined` (1: draw a line to the next point):
+    over time, broken only by a gap longer than GAP_S (the loads are only on ticks with a DAQ block, about every
+    other one: drawn alone, each would be a dot)."""
+    pair = frame.select(pl.col(x).cast(pl.Float64).alias("x"), pl.col(y).cast(pl.Float64).alias("y")).drop_nulls()
+    xs, ys = pair["x"].to_numpy(), pair["y"].to_numpy()
+    keep = np.isfinite(xs) & np.isfinite(ys)
+    xs, ys = xs[keep], ys[keep]
+    if x in (TIME, "t"):
+        joined = np.append(np.diff(xs) <= GAP_S, False)
+    else:
+        joined = np.append(np.ones(max(len(xs) - 1, 0), bool), False)
+    return xs, ys, joined.astype(np.int32)
+
+
+def run_label(paths: DayPaths, run: str) -> str:
+    """A run for the run list: its ID, status, length, and its flags from the day's Log (run_flags.json)."""
+    m = meta(paths, run)
+    t0, t1 = m.get("t_start"), m.get("t_end")
+    length = "" if t1 is None or t0 is None else f", {float(t1) - float(t0):.0f} s"  # type: ignore[arg-type]
+    flag = read_flags(paths).runs.get(run)
+    marks = "" if flag is None else ("  ✗ " if flag.exclude else "  ⚑ ") + ", ".join(flag.flags)
+    return f"{run}  ({m.get('status')}{length}){marks}"
+
+
+def contour_grid(x: np.ndarray, y: np.ndarray, z: np.ndarray, cells: int = CONTOUR_CELLS,
+                 reach: float = CONTOUR_REACH) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Scattered (x, y, z) -> (x edges, y edges, grid (cells, cells), index [i_x, i_y]): each cell the Gaussian-weighted
+    mean of z (width `reach` of each axis's span, the axes scaled alike), NaN where no point is within `reach`."""
+    keep = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
+    x, y, z = x[keep], y[keep], z[keep]
+    if len(x) > CONTOUR_MAX_POINTS:  # many points (100 Hz ticks): their means in small bins first
+        x, y, z = _bin_means(x, y, z, cells * 2)
+    span_x, span_y = max(float(np.ptp(x)), 1e-9), max(float(np.ptp(y)), 1e-9)
+    xe = np.linspace(x.min(), x.max(), cells + 1)
+    ye = np.linspace(y.min(), y.max(), cells + 1)
+    cx, cy = (xe[:-1] + xe[1:]) / 2, (ye[:-1] + ye[1:]) / 2
+    dx = (cx[:, None, None] - x[None, None, :]) / span_x  # (cells, 1, n)
+    dy = (cy[None, :, None] - y[None, None, :]) / span_y  # (1, cells, n)
+    d2 = dx ** 2 + dy ** 2  # (cells, cells, n)
+    weight = np.exp(-d2 / (2 * (reach / 2) ** 2))
+    grid = (weight * z).sum(axis=2) / np.maximum(weight.sum(axis=2), 1e-300)
+    grid[d2.min(axis=2) > reach ** 2] = np.nan
+    return xe, ye, grid
+
+
+def _bin_means(x: np.ndarray, y: np.ndarray, z: np.ndarray, bins: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The points' mean (x, y, z) in each of bins x bins cells that has any."""
+    ix = np.minimum(((x - x.min()) / max(float(np.ptp(x)), 1e-9) * bins).astype(np.int64), bins - 1)
+    iy = np.minimum(((y - y.min()) / max(float(np.ptp(y)), 1e-9) * bins).astype(np.int64), bins - 1)
+    means = (pl.DataFrame({"cell": ix * bins + iy, "x": x, "y": y, "z": z})
+             .group_by("cell").agg(pl.col("x", "y", "z").mean()))
+    return means["x"].to_numpy(), means["y"].to_numpy(), means["z"].to_numpy()

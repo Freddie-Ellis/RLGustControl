@@ -45,7 +45,8 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 
 from src.config import CONFIG, RigParams
-from src.data.tunnel import meta, run_stream, steady_points
+from src.data.tunnel import meta, run_stream, session_info, steady_points
+from src.data.tunnel_log import TUNNEL_COLUMNS, log_at
 from src.hw.tunnel.day import DayPaths
 from src.ml.atomic import atomic_write_text
 
@@ -136,9 +137,9 @@ def load_tare(paths: DayPaths) -> Tare | None:
     return Tare.model_validate_json(paths.loadcell_tare_file.read_text()) if paths.loadcell_tare_file.is_file() else None
 
 
-def tare_from_run(paths: DayPaths, run: str) -> Tare:
+def tare_of_run(paths: DayPaths, run: str) -> Tare:
     """A tare from a recorded wind-off run: the bridges' mean volts over each steady hold, at its alpha (points at the
-    same alpha, to 0.05 deg, averaged). Saved as the day's tare in use, and kept by time."""
+    same alpha, to 0.05 deg, averaged). Nothing saved (tare_from_run saves it as the day's tare in use)."""
     points = steady_points(paths, run)
     missing = [c for c in [*BRIDGE_COLUMNS, "alpha"] if c not in points.columns]
     if points.is_empty() or missing:
@@ -147,13 +148,36 @@ def tare_from_run(paths: DayPaths, run: str) -> Tare:
     table = (points.with_columns(alpha_key=(alpha / 0.05).round() * 0.05)
              .group_by("alpha_key").agg(pl.col(BRIDGE_COLUMNS).mean()).sort("alpha_key")
              .drop_nulls(BRIDGE_COLUMNS))
-    tare = Tare(run=run, time=str(meta(paths, run)["start_time"]), alpha_deg=table["alpha_key"].fill_null(0.0).to_list(),
+    return Tare(run=run, time=str(meta(paths, run)["start_time"]), alpha_deg=table["alpha_key"].fill_null(0.0).to_list(),
                 volts=table.select(BRIDGE_COLUMNS).to_numpy().tolist())
+
+
+def tare_from_run(paths: DayPaths, run: str) -> Tare:
+    """tare_of_run, saved as the day's tare in use, and kept by time."""
+    tare = tare_of_run(paths, run)
     paths.loadcell_tares_dir.mkdir(parents=True, exist_ok=True)
     text = tare.model_dump_json(indent=1)
     atomic_write_text(paths.loadcell_tares_dir / f"{datetime.now():%Y%m%d-%H%M%S}_{run}.json", text)
     atomic_write_text(paths.loadcell_tare_file, text)
     return tare
+
+
+def tare_at_time(tares: list[Tare], when: datetime) -> Tare:
+    """The tare at `when`, from tares taken through the day (the zero drifts): linear in time between the last one
+    before and the first one after (each tare's time is its run's start), held before the first and after the last.
+    The blend is a Tare at the first one's alphas; its `run` names both and the weight."""
+    ordered = sorted(tares, key=lambda tare: datetime.fromisoformat(tare.time))
+    times = [datetime.fromisoformat(tare.time).timestamp() for tare in ordered]
+    now = when.timestamp()
+    after = next((k for k, t in enumerate(times) if t > now), len(ordered))
+    if after == 0 or after == len(ordered):
+        return ordered[min(after, len(ordered) - 1)]
+    a, b = ordered[after - 1], ordered[after]
+    w = (now - times[after - 1]) / (times[after] - times[after - 1])
+    alpha = np.asarray(a.alpha_deg, dtype=np.float64)
+    volts = (1 - w) * a.at(alpha) + w * b.at(alpha)
+    return Tare(run=f"{a.run} {1 - w:.2f} + {b.run} {w:.2f}", time=when.isoformat(), alpha_deg=a.alpha_deg,
+                volts=volts.tolist())
 
 
 class LoadCell:
@@ -217,12 +241,12 @@ def setup_summary(setup: DaqSetup, tare: Tare | None) -> dict[str, object]:
 
 
 def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Literal["tick", "daq"] = "tick",
-              setup: DaqSetup | None = None, tare: Tare | None = None) -> Path:
-    """A run's loads, lift, drag and coefficients again, from its recorded volts and alpha: at q_pa (None: the q it
-    recorded, per row), with `setup` and `tare` (None: the ones its meta.json says it used; failing that the day's
-    current ones). From the tick stream (100 Hz) or the daq stream (the DAQ's full rate; alpha and the recorded q
-    from the tick it falls in). Written to data/<run>/loads_<stream>.parquet with a .json of what it used; returns
-    the parquet's path."""
+              setup: DaqSetup | None = None, tare: Tare | None = None, log: pl.DataFrame | None = None) -> Path:
+    """A run's loads, lift, drag and coefficients again, from its recorded volts and alpha: at q_pa (None: the tunnel
+    log's q if `log` is given (src/data/tunnel_log.py; its columns are added too), else the q it recorded, per row),
+    with `setup` and `tare` (None: the ones its meta.json says it used; failing that the day's current ones). From the
+    tick stream (100 Hz) or the daq stream (the DAQ's full rate; alpha and the recorded q from the tick it falls in).
+    Written to data/<run>/loads_<stream>.parquet with a .json of what it used; returns the parquet's path."""
     m = meta(paths, run)
     recorded = m.get("loadcell") or {}
     assert isinstance(recorded, dict)
@@ -243,6 +267,11 @@ def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Lite
     data = data.drop_nulls(BRIDGE_COLUMNS)
     if data.is_empty():
         raise ValueError(f"{run}: no load cell volts in its {stream} stream")
+    if log is not None:  # the tunnel's own measurements, at each row's wall time
+        start = datetime.fromisoformat(str(session_info(paths, str(m["session"]))["start_time"])).timestamp()
+        data = data.hstack(log_at(log, start + data["t"].to_numpy()))
+        if q_pa is None:
+            data = data.with_columns(q=pl.col("tunnel_q_pa"))
     stand = pl.coalesce(pl.col("alpha"), pl.col("alpha_target").fill_nan(None))
     data = data.with_columns(alpha_model=(stand + setup.alpha_offset_deg).cast(pl.Float64),
                              q=pl.lit(q_pa, pl.Float64) if q_pa is not None else pl.col("q").cast(pl.Float64))
@@ -256,11 +285,14 @@ def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Lite
         **{c: v for c, v in zip(FREESTREAM_COLUMNS, freestream(loads, alpha).T)},
         **{c: v for c, v in zip(COEFFICIENT_COLUMNS, coefficients(loads, q, alpha).T)},
     }).fill_nan(None)
+    if log is not None:
+        out = out.hstack(data.select(TUNNEL_COLUMNS))
     path = paths.run_dir(run) / f"loads_{stream}.parquet"
     out.write_parquet(path)
+    source = q_pa if q_pa is not None else ("the tunnel log" if log is not None else "as recorded")
     atomic_write_text(path.with_suffix(".json"), json.dumps({
         "time": datetime.now().isoformat(timespec="seconds"), "stream": stream,
-        "q_pa": q_pa if q_pa is not None else "as recorded", **setup_summary(setup, tare)}, indent=1))
+        "q_pa": source, **setup_summary(setup, tare)}, indent=1))
     return path
 
 

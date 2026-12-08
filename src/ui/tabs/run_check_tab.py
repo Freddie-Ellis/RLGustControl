@@ -35,7 +35,7 @@ import numpy as np
 import polars as pl
 import pyqtgraph as pg
 from qtpy.QtCore import Qt, QTimer
-from qtpy.QtGui import QColor
+from qtpy.QtGui import QColor, QPen
 from qtpy.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -66,7 +66,7 @@ from src.data.tunnel import (
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
-from src.ui.plotting import corner_legend, series_pen
+from src.ui.plotting import ScrollingPlots, corner_legend, series_pen
 from src.ui.tabs.run_taps_view import RunTapsView
 from src.ui.tabs.tap_view import TapView
 
@@ -89,6 +89,9 @@ WHOLE_DAY = "(whole day)"
 DAY_LOAD_MS = 300  # the whole day: a stretch is loaded once a zoom or pan of the plots has stopped this long
 DAY_STREAMS = ("tick", "pcb")  # the loads are in the tick rows (the daq stream holds the raw volts)
 RUN_AXIS = "time from the run's start [s]"
+# Loads (and their coefficients) are only on the ticks that got a DAQ block, about every other one: join those, but
+# break the line over a gap longer than this (the DAQ really stopped)
+LOAD_GAP_S = 0.25
 PANEL_MIN_PX = 140  # each Run page plot at least this tall (the page scrolls): small plots are hard to read
 
 
@@ -161,7 +164,8 @@ class RunCheckTab(QWidget):
         left.addWidget(self.lower)
         left.setSizes([420, 380])
 
-        self.plots = pg.GraphicsLayoutWidget()
+        # the page scrolls: the wheel scrolls it; the band above picks the time, or a middle-button drag on a plot
+        self.plots = ScrollingPlots(middle_pan=True)
         titles = ("alpha [deg]", "surface cmd [deg]", "PCB output [us]", "forces [N]", "moments [N m]",
                   "coefficients",
                   "taps [Pa]", "tick late [ms]")
@@ -171,6 +175,8 @@ class RunCheckTab(QWidget):
             plot.setLabel("left", title)
             plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" over the label of a small trace
             plot.showGrid(x=True, y=True, alpha=0.3)
+            plot.setMouseEnabled(x=False, y=False)  # no wheel zoom on a scrolling page; y always fits the data
+            plot.hideButtons()
             corner_legend(plot)
             # Draw about one point per pixel, not every sample: drawing long curves holds Python's lock, and the
             # recorder's 100 Hz tick (another thread of this process) waited up to 2 s behind it (6 Dec 2026)
@@ -473,7 +479,7 @@ class RunCheckTab(QWidget):
             self._draw_loads(tick, forces, moments)
             present = [c for c in COEFFICIENTS if c in tick.columns and tick[c].is_not_null().any()]
             for k, column in enumerate(present):
-                coefs.plot(x, tick[column].to_numpy(), pen=series_pen(k), name=column, connect="finite")
+                _plot_sparse(coefs, x, tick[column], pen=series_pen(k), name=column)
             if not present:
                 _note(coefs, "no coefficients (no loads, or q below the minimum: wind off)")
             median = tap_median(tick).to_numpy()
@@ -502,12 +508,11 @@ class RunCheckTab(QWidget):
         x = tick["x"].to_numpy()
         recorded = [c for c in (*FORCES, *FREESTREAM, *MOMENTS) if c in tick.columns and tick[c].is_not_null().any()]
         for k, column in enumerate(c for c in FORCES if c in recorded):
-            forces.plot(x, tick[column].to_numpy(), pen=series_pen(k), name=column, connect="finite")
+            _plot_sparse(forces, x, tick[column], pen=series_pen(k), name=column)
         for k, column in enumerate(c for c in FREESTREAM if c in recorded):
-            forces.plot(x, tick[column].to_numpy(), pen=series_pen(FREESTREAM_COLOURS[k], 2, dashed=True), name=column,
-                        connect="finite")
+            _plot_sparse(forces, x, tick[column], pen=series_pen(FREESTREAM_COLOURS[k], 2, dashed=True), name=column)
         for k, column in enumerate(c for c in MOMENTS if c in recorded):
-            moments.plot(x, tick[column].to_numpy(), pen=series_pen(k), name=column, connect="finite")
+            _plot_sparse(moments, x, tick[column], pen=series_pen(k), name=column)
         for plot, columns in ((forces, FORCES), (moments, MOMENTS)):
             if not any(c in recorded for c in columns):
                 _note(plot, "no loads (DAQ off, or the load cell not set up: daq.json, a tare)")
@@ -616,6 +621,16 @@ class RunCheckTab(QWidget):
         start, end = self._items[row]
         margin = EVENT_MARGIN_S if end == start else LOOK_MARGIN_S
         self.band.setRegion((start - margin, end + margin))  # fires _band_released
+
+
+def _plot_sparse(plot: pg.PlotItem, x: np.ndarray, values: pl.Series, pen: QPen, name: str) -> None:
+    """A column that is empty on some ticks (the loads: only ticks with a DAQ block): its values joined up, broken only
+    over a gap longer than LOAD_GAP_S. connect="finite" over every tick would leave each value alone, drawn as a dot."""
+    y = values.cast(pl.Float64).fill_null(np.nan).to_numpy()
+    has = np.isfinite(y)
+    xs, ys = x[has].astype(float), y[has]
+    joined = np.append(np.diff(xs) <= LOAD_GAP_S, False)  # 1: joined to the next point
+    plot.plot(xs, ys, pen=pen, name=name, connect=joined.astype(np.int32))
 
 
 def _note(plot: pg.PlotItem, text: str) -> None:

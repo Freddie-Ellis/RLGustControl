@@ -1,7 +1,7 @@
 """Run Check's Taps page: every tap of one recorded run against time, one small plot each.
 
-Tap n is the tap numbered n on the model (odd left, even right), eight to a row so each right tap sits beside its left
-mirror twin (1 | 2, 3 | 4, ...). Each plot is the tap's per-tick pressure (100 Hz, the tick stream's tap_nn) against
+Tap n is the tap numbered n on the model (odd left, even right), two to a row so each right tap sits beside its left
+mirror twin (1 | 2, 3 | 4, ...): wide plots, ROW_PX tall, on a page that scrolls (the wheel scrolls; it never zooms). Each plot is the tap's per-tick pressure (100 Hz, the tick stream's tap_nn) against
 time from the run's start; its title names where the tap is and its sensor channel. A tap that read off-scale in the
 run (broken or unplugged sensor) is drawn grey and says so. The time range follows Run Check's whole-run band; the y
 axes fit each tap, or share one fixed range (the box at the top).
@@ -15,14 +15,15 @@ import numpy as np
 import pyqtgraph as pg
 from qtpy.QtCore import QTimer
 from qtpy.QtGui import QPen, QShowEvent
-from qtpy.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from qtpy.QtWidgets import QCheckBox, QDoubleSpinBox, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from src.config import CONFIG
 from src.hw.tunnel import tap_field
 from src.hw.tunnel.taps import TAP_COLUMNS
-from src.ui.plotting import series_pen
+from src.ui.plotting import ScrollingPlots, series_pen
 
-COLUMNS = 8  # plots per row: an even number keeps each mirror pair (2k - 1, 2k) side by side
+COLUMNS = 2  # plots per row: each mirror pair (2k - 1, 2k) side by side, wide enough to read
+ROW_PX = 130  # each row of plots this tall: the page scrolls rather than squash them
 DEAD_PEN = pg.mkPen((110, 110, 110))
 BAD = "#e57373"
 SETTLE_MS = 150  # a time range is applied once it has stopped changing this long
@@ -59,13 +60,17 @@ class RunTapsView(QWidget):
         self.range_pa.valueChanged.connect(self._set_y)
         header = QHBoxLayout()
         header.addWidget(self.note, stretch=1)
+        header.addWidget(QLabel("x: time from the run's start [s]"))  # named once here, not under every plot
         header.addWidget(self.fixed)
         header.addWidget(self.range_pa)
 
-        self.graphics = pg.GraphicsLayoutWidget()
+        self.graphics = ScrollingPlots()
         self.plots: list[pg.PlotItem] = []
         self.curves: list[pg.PlotDataItem] = []
         rows = -(-CONFIG.rig.n_taps // COLUMNS)
+        self.graphics.setMinimumHeight(ROW_PX * rows)
+        for col in range(COLUMNS):  # equal widths, left taps and right
+            self.graphics.ci.layout.setColumnStretchFactor(col, 1)
         for i in range(CONFIG.rig.n_taps):
             row, col = divmod(i, COLUMNS)
             plot = self.graphics.addPlot(row=row, col=col)
@@ -74,8 +79,6 @@ class RunTapsView(QWidget):
             plot.hideButtons()
             plot.getAxis("left").setWidth(34)
             plot.getAxis("left").enableAutoSIPrefix(False)
-            if row < rows - 1:
-                plot.getAxis("bottom").setStyle(showValues=False)
             plot.setDownsampling(auto=True, mode="peak")
             plot.setClipToView(True)
             if i:
@@ -83,12 +86,14 @@ class RunTapsView(QWidget):
             self.curves.append(plot.plot(pen=_pen(i), connect="finite"))
             self.plots.append(plot)
             self._title(i, dead=False)
-        self.plots[-1].setLabel("bottom", "time from the run's start [s]")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(header)
-        layout.addWidget(self.graphics, stretch=1)
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setWidget(self.graphics)
+        layout.addWidget(page, stretch=1)
 
     def set_labels(self, labels: tuple[str, ...]) -> None:
         """Each tap's place and channel, from the day's tap map (taps.py TapMap.labels)."""
@@ -133,8 +138,8 @@ class RunTapsView(QWidget):
                 plot.enableAutoRange(axis="y")
 
     def _title(self, i: int, dead: bool) -> None:
-        note = f"<span style='color:{BAD}'>OFF-SCALE</span> {self.labels[i]}" if dead else self.labels[i]
-        self.plots[i].setTitle(f"<span style='font-size:7.5pt'><b>{TAP_COLUMNS[i]}</b> {note}</span>")
+        flag = f" <span style='color:{BAD}'>OFF-SCALE</span>" if dead else ""
+        self.plots[i].setTitle(f"<span style='font-size:8pt'><b>{TAP_COLUMNS[i]}</b>{flag} {self.labels[i]}</span>")
 
     def _set_y(self) -> None:
         for plot in self.plots:

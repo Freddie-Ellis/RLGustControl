@@ -3,10 +3,60 @@
 import numpy as np
 import pyqtgraph as pg
 from qtpy.QtCore import Qt
-from qtpy.QtGui import QPen
+from qtpy.QtGui import QMouseEvent, QPen, QWheelEvent
 from torch import Tensor
 
 pg.setConfigOptions(antialias=True)
+
+
+class ScrollingPlots(pg.GraphicsLayoutWidget):
+    """Plots on a page that scrolls (in a QScrollArea): the mouse wheel scrolls the page, never zooms a plot.
+    With `middle_pan`, a middle-button drag across a plot pans the time (x) axis: plots x-linked to it follow, and so
+    does anything listening to its range (Run Check's band)."""
+
+    def __init__(self, middle_pan: bool = False) -> None:
+        super().__init__()
+        self.middle_pan = middle_pan
+        self._pan: tuple[pg.ViewBox, float] | None = None  # the plot being dragged, the cursor's last x in its data
+
+    def wheelEvent(self, ev: QWheelEvent | None) -> None:
+        if ev is not None:
+            ev.ignore()  # passed up to the scroll area
+
+    def _view_x(self, ev: QMouseEvent) -> tuple[pg.ViewBox, float] | None:
+        """The plot under the cursor and the cursor's x in its data, if over one."""
+        scene_pos = self.mapToScene(ev.position().toPoint())
+        for item in self.scene().items(scene_pos):
+            if isinstance(item, pg.ViewBox):
+                return item, item.mapSceneToView(scene_pos).x()
+        return None
+
+    def mousePressEvent(self, ev: QMouseEvent | None) -> None:
+        if ev is not None and self.middle_pan and ev.button() == Qt.MouseButton.MiddleButton:
+            self._pan = self._view_x(ev)
+            if self._pan is not None:
+                ev.accept()
+                return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev: QMouseEvent | None) -> None:
+        if ev is not None and self._pan is not None:
+            view, last_x = self._pan
+            x = view.mapSceneToView(self.mapToScene(ev.position().toPoint())).x()
+            (x0, x1), shift = view.viewRange()[0], last_x - x  # drag right: earlier times come into view
+            view.setXRange(x0 + shift, x1 + shift, padding=0)
+            # the range moved under the cursor: its x in the data is now last_x again
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev: QMouseEvent | None) -> None:
+        if ev is not None and self._pan is not None and ev.button() == Qt.MouseButton.MiddleButton:
+            self._pan = None
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
 
 PRESSURE_COLORMAP = pg.colormap.get("CET-D1")  # diverging, for tap pressures: suction blue, pressure red
 PRESSURE_LOOKUP = PRESSURE_COLORMAP.getLookupTable(nPts=256)
@@ -21,7 +71,11 @@ def series_pen(i: int, width: float = 1.5, dashed: bool = False) -> QPen:
 
 def corner_legend(plot: pg.PlotItem) -> pg.LegendItem:
     """A compact legend in the plot's top left corner, on a see-through dark backing so it reads over traces."""
-    return plot.addLegend(offset=(5, 2), labelTextSize="7pt", verSpacing=-5, horSpacing=6, brush=(0, 0, 0, 140))
+    from src.ui import theme  # here: theme imports this module's neighbours, not the other way round at load
+
+    light = theme.is_light()
+    return plot.addLegend(offset=(5, 2), labelTextSize="7pt", verSpacing=-5, horSpacing=6,
+                          brush=theme.legend_brush(light), labelTextColor=theme.LEGEND_TEXT[light])
 
 
 def plot_batch(plot: pg.PlotItem, t: Tensor, y: Tensor, pen: QPen, name: str | None = None) -> None:

@@ -47,6 +47,11 @@ def stream(paths: DayPaths, name: str, session: str | None = None) -> pl.LazyFra
     ).drop("path")
 
 
+def session_info(paths: DayPaths, session: str) -> dict[str, object]:
+    """A recording session's session.json (its start_time is the wall time of its t = 0)."""
+    return json.loads((paths.continuous_dir / session / "session.json").read_text())
+
+
 def meta(paths: DayPaths, run: str) -> dict[str, object]:
     return json.loads((paths.run_dir(run) / "meta.json").read_text())
 

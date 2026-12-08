@@ -16,7 +16,8 @@ from src.config import CONFIG
 from src.hw.tunnel.wing_model import Part
 from src.ui.plotting import BLANK_WING, PRESSURE_LOOKUP
 
-BACKGROUND = "#101014"
+BACKGROUND = {False: "#101014", True: "#e9e9ee"}  # dark and light UI (theme.py)
+TABLE_TEXT = {False: "white", True: "black"}
 UPPER_LEFT = 2  # vtkCornerAnnotation corner for the angle table
 CAMERA_ZOOM = 1.6  # past the fit-everything view: the wing fills the panel, the table fits beside it
 CAMERA_FROM = np.array([0.6, 0.0, 0.35])  # the camera's direction from the wing's middle: behind, 30 deg above, so the
@@ -30,7 +31,8 @@ class WingView3D(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.plotter = QtInteractor(self)
-        self.plotter.set_background(BACKGROUND)
+        self.light = False
+        self.plotter.set_background(BACKGROUND[self.light])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.plotter.interactor)
@@ -51,10 +53,18 @@ class WingView3D(QWidget):
             self.actors.append(self.plotter.add_mesh(pv.PolyData(part.points, part.faces), color=colour,
                                                      smooth_shading=True))
         self.table = self.plotter.add_text("", position="upper_left", font_size=9, font="courier",
-                                           color="white")
+                                           color=TABLE_TEXT[self.light])
         self.drawn = [float("nan")] * len(parts)  # the first show_angles draws everything
         self.show_angles([0.0] * CONFIG.rig.n_surfaces)
         self._place_camera()
+
+    def set_light(self, light: bool) -> None:
+        """The light or dark UI (theme.apply calls it)."""
+        self.light = light
+        self.plotter.set_background(BACKGROUND[light])
+        if self.table is not None:
+            self.table.GetTextProperty().SetColor(pv.Color(TABLE_TEXT[light]).float_rgb)
+        self.plotter.render()
 
     def _colour(self, deg: float) -> tuple[float, float, float]:
         shade = int(np.clip((deg + self.limit) / (2 * self.limit) * 255, 0, 255))

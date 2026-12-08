@@ -8,6 +8,10 @@
                                     input each bridge is on, the calibration matrix, axes, centre, alpha offset, q signal
     loadcell_tare.json              the wind-off load cell tare in use (volts against alpha, from a tare run)
     loadcell_tares/<time>_<run>.json  every tare taken that day
+    stuck_surfaces.json             surfaces that did not move that day and the angle they held: post-processing and
+                                    the Analysis tab show them there, whatever was commanded (src/hw/tunnel/postpro.py)
+    run_flags.json                  what the day's Log says about runs: superseded, wind off, tufts ... (postpro.py)
+    WT-Log-<yyyy-mm-dd>.txt         the tunnel's own log: speed, q, air (src/data/tunnel_log.py)
     data/continuous/<session>/      everything every device sent, all day, in chunks (src/hw/tunnel/recorder.py)
         session.json                when the session started, its devices and settings
         events.jsonl                every message the recorder gave (pauses and why, aborts, zeros, errors), with its
@@ -71,6 +75,14 @@ class DayPaths:
     @property
     def loadcell_tares_dir(self) -> Path:
         return self.root / "loadcell_tares"
+
+    @property
+    def stuck_surfaces_file(self) -> Path:
+        return self.root / "stuck_surfaces.json"
+
+    @property
+    def run_flags_file(self) -> Path:
+        return self.root / "run_flags.json"
 
     @property
     def data_dir(self) -> Path:

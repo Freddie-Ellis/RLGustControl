@@ -71,17 +71,21 @@ STAND: dict[str, dict[str, str]] = {
 
 LOAD_CELL = {
     f"lc_{k}": {
+        "physical source": f"ATI gauge output SG{k} (each load is a mix of all six gauges through the .cal matrix)",
+        "make / model": "ATI Mini40 IP65 6-axis F/T sensor FT56924 (DAQ type), calibration SI-20-1 (Fx, Fy 20 N; Fz 60 N; Tx, Ty, Tz 1 N m), "
+                        "factory calibrated (recalibrated by ATI yearly)",
+        "signal type": "Strain gauge voltage, +-10 V, ground referenced differential (.cal OutputRange 20)",
         "device": "NI USB-6212 'Dev1' (serial 32501644; 16-bit, 400 kS/s aggregate, 8 differential / 16 single-ended AI; "
                   "USB bus-powered)",
-        "channel": f"AI{k} differential (AI{k}+ / AI{k + 8} as AI{k}-): AI0..AI5 each read a steady -0.075 V "
-                   "(0.3 mV rms) wind off, AI6/AI7 float (8 Dec 2026). TODO: which output is on which AI (push the "
-                   "model), <day>/daq.json bridges",
+        "channel": f"AI{k} differential (AI{k}+ / AI{k + 8} as AI{k}-), gauge SG{k} (<day>/daq.json bridges). "
+                   "TODO: 8 Dec 2026 AI5 (SG5) read the same as the unconnected AI6/AI7: check its wiring",
         "resolution": "16-bit",
         "sample rate": "1000 per input (daq.json rate_hz), hardware-timed",
         "saved at": "every sample, raw volts (daq/*.parquet lc_0..lc_5); per tick: their means, the tared loads in "
                     "model axes, moments about the load cell's centre (fx..mz) and the coefficients (C_L..C_n)",
-        "calibration": "TODO: the 6x6 matrix from the certificate, the axes (push the model), "
-                       "the alpha offset: <day>/daq.json. Wind-off tare against alpha from a tare run",
+        "calibration": "ATI 6x6 matrix (UserAxis rows) from FT56924 mini40.cal, calibrated 27 Jan 2025, in "
+                       "<day>/daq.json (python -m src.hw.tunnel.ati_cal). TODO: the axes (push the model). Wind-off "
+                       "tare against alpha from a tare run (ATI's bias)",
         "code": "src/hw/tunnel/devices.py NiDaq -> src/hw/tunnel/loadcell.py",
         "notes": "8 Dec 2026: NI error -50808 (USB transfer failed) came from a bad USB cable; a new cable fixed it. "
                  "If it comes back, check the cable first, and tie it down",
@@ -141,10 +145,10 @@ TAPS = {
         "resolution": "24-bit ADC: 0.15 uV per code. Noise 0.7 uV rms = 0.3 Pa rms at the nominal sensitivity "
                       "(measured 6 Dec 2026, wind off, 500 Hz)",
         "anti-alias": "The ADC's sinc3 digital filter (OSR 8192, 500 SPS)",
-        "calibration": "V = n * 1.25 / (32 * 2^23); p = (V - V0) / S, S = 2.5 uV/Pa nominal (25 mV over 10 kPa, "
-                       "CONFIG.rig.tap_sensitivity_v_per_pa). TODO: S and its sign per sensor: the wind-off offsets "
-                       "alternate + - + - + - over channels 1-6 on every ADC (6 Dec 2026), as if every other "
-                       "bridge were wired the other way round",
+        "calibration": "V = n * 1.25 / (32 * 2^23); p = s (V - V0) / S, S = 2.5 uV/Pa nominal (25 mV over 10 kPa, "
+                       "CONFIG.rig.tap_sensitivity_v_per_pa); s = -1 on channels 2, 4, 6 of every ADC (bridge wired "
+                       "the other way round: alternating wind-off offsets 6 Dec, equal and opposite mirror pairs wind "
+                       "on 8 Dec 2026; taps.py REVERSED_CHANNELS). TODO: S per sensor; confirm the sign by blowing",
         "zero": "Wind-off zero V0 per channel (offsets 1-3 mV): Zero taps button in the Wind Tunnel tab (2 s mean, "
                 "<day>/tap_zero.json, copied into each run's meta.json)",
         "code": "src/hw/pcb/pcb.ino (ADS131M08 driver, P lines) -> src/hw/tunnel/devices.py SerialPcb.drain_taps "

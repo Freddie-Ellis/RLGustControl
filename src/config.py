@@ -108,11 +108,12 @@ class RigParams(BaseModel):
     # flaps take the servo's 1000 / 90 us per deg; the splitters open 64 - 66 deg over the 750 us to their stop, so
     # 750 / 65. The sign makes a positive command the CFD's positive (cad/uav/geometry.toml): wingtips and TE flaps
     # trailing edge up, LE flaps leading edge down, splitters open. Each pair's servos are mirrored, so the right and
-    # left of a pair have opposite signs. Measured: wingtip_r, le_flap_l, obte_flap_l, ibte_flap_l move that way as the
-    # pulse rises; wingtip_l, le_flap_r, obte_flap_r, ibte_flap_r as it falls. TODO: confirm a wingtip's "up" in the
-    # test meant its trailing edge.
+    # left of a pair have opposite signs. Measured: le_flap_l, obte_flap_l, ibte_flap_l and wingtip_l move that way as
+    # the pulse rises; le_flap_r, obte_flap_r, ibte_flap_r and wingtip_r as it falls. The wingtips were the other way
+    # round until 8 Dec 2026, when they were seen moving the wrong way on the model (the test's wingtip "up" was not
+    # its trailing edge): flipped
     servo_us_per_deg: tuple[float, ...] = (
-        1000 / 90, -1000 / 90,  # wingtip r, l
+        -1000 / 90, 1000 / 90,  # wingtip r, l
         -1000 / 90, 1000 / 90,  # LE flap r, l
         -1000 / 90, 1000 / 90,  # OB TE flap r, l
         -1000 / 90, 1000 / 90,  # IB TE flap r, l

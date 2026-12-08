@@ -82,7 +82,8 @@ FLUSH_S: float = 5.0  # chunk length of the continuous files
 STALL_S: dict[str, float] = {"pcb": 0.5, "taps": 0.5, "daq": 0.5, "stand": 1.0}
 TAP_VIEW_TICKS: int = 20  # the live tap contour averages this many ticks (0.2 s)
 TAP_ROLLING_TICKS: int = 50  # the live mean-tap plot's rolling mean (0.5 s)
-PLOT_LOADS: list[str] = [*LOAD_COLUMNS, *FREESTREAM_COLUMNS]  # the live plots' loads: forces, moments, lift, drag
+# the live plots' loads: forces, moments, lift, drag, and the load cell's raw volts (shown with or without a calibration)
+PLOT_LOADS: list[str] = [*LOAD_COLUMNS, *FREESTREAM_COLUMNS, *BRIDGE_COLUMNS]
 PRESS_PA: float = 30.0  # a hand-pressed tap: moved at least this (noise is ~0.3 Pa)...
 PRESS_RATIO: float = 3.0  # ...and this many times more than any other tap
 # Reached alpha within this. The stand firmware locks within FINE_TOL_PULSES = 3 (linactuator.ino), which is 0.15 deg
@@ -505,7 +506,7 @@ class Recorder:
         working = self.taps.working(np.array([last[c] for c in RAW_COLUMNS], dtype=np.float64))
         dead = ", ".join(TAP_COLUMNS[i] for i in np.flatnonzero(~working))
         self.tap_status = (f"{adcs}, since power-up: CRC errors {last['crc_errors']}, missed {last['missed']}, "
-                           f"dropped {last['dropped']}" + (f"<br>off-scale (left out): {dead}" if dead else ""))
+                           f"dropped {last['dropped']}" + (f"<br>broken, left out (off-scale, or marked in the Tap map): {dead}" if dead else ""))
 
     def _finish_zero(self) -> None:
         assert self.zeroing is not None
@@ -617,7 +618,10 @@ class Recorder:
                 self.loadcell = LoadCell(load_setup(self.paths), load_tare(self.paths))
                 tare = self.loadcell.tare
                 self._say(f"load cell setup reloaded; tare {'from ' + tare.run if tare else 'none'}"
-                          + (f"; {self.loadcell.ready}" if self.loadcell.ready else ": loads and coefficients live"))
+                          + ("; loads UNTARED until a wind-off tare, no coefficients"
+                             if self.loadcell.setup.calibrated and not self.loadcell.tared
+                             else f"; {self.loadcell.ready}" if self.loadcell.ready
+                             else ": loads and coefficients live"))
         elif name == "zero_taps":
             if not self.devices.on["taps"]:
                 self._say("the PCB is off: no taps to zero")
@@ -949,8 +953,9 @@ class Recorder:
         lift_drag = freestream(loads, np.array([alpha])) if known else None
         for i, c in enumerate(FREESTREAM_COLUMNS):
             row[c] = None if lift_drag is None else float(lift_drag[0, i])
+        tared = self.loadcell is None or self.loadcell.tared  # untared loads: no coefficients from them
         coefs = (coefficients(loads, np.array([q]), np.array([alpha]))
-                 if known and q is not None and q >= MIN_Q_PA else None)
+                 if known and tared and q is not None and q >= MIN_Q_PA else None)
         for i, c in enumerate(COEFFICIENT_COLUMNS):
             row[c] = None if coefs is None else float(coefs[0, i])
         raw = raw_means(frames.get("taps"))
@@ -1035,7 +1040,10 @@ class Recorder:
         if self.loadcell is None:
             return ""
         tare = self.loadcell.tare
-        return self.loadcell.ready or f"loads live: tare from {tare.run if tare else '?'}, alpha offset "                                       f"{self.loadcell.setup.alpha_offset_deg:+.2f} deg"
+        if tare is None and self.loadcell.setup.calibrated:
+            return "loads UNTARED (weight and offsets in them; no coefficients): take a wind-off tare"
+        return self.loadcell.ready or (f"loads live: tare from {tare.run if tare else '?'}, alpha offset "
+                                       f"{self.loadcell.setup.alpha_offset_deg:+.2f} deg")
 
     def _say(self, text: str) -> None:
         """A message for the operator, also kept in the session's events.jsonl (on the session clock) so the day's

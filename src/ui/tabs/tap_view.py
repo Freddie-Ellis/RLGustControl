@@ -147,7 +147,7 @@ class TapView(QWidget):
         out = []
         for i in taps.tolist():
             value = ("no data" if pa is None or working is None else f"{pa[i]:+.1f} Pa" if working[i]
-                     else "OFF-SCALE: sensor broken or unplugged")
+                     else "BROKEN: off-scale (unplugged), or marked broken in the Tap map")
             out.append(f"{self.tap_names[i]}\n{value}")
         return out
 

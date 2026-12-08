@@ -8,7 +8,8 @@ with the raw 24-bit codes of all 64 ADC channels (8 ADS131M08, 8 channels each).
 stream (RAW_COLUMNS), and calibrated on the PC, where calibration is easy to change (board guide, section 6):
 
     V = n * ADC_VREF_V / (ADC_GAIN * 2^23)            the bridge voltage
-    p = (V - V0) / S                                    V0 the channel's wind-off zero, S = tap_sensitivity_v_per_pa
+    p = s (V - V0) / S                                  V0 the channel's wind-off zero, S = tap_sensitivity_v_per_pa,
+                                                        s = -1 on the even channels (REVERSED_CHANNELS), else +1
 
 The 48 taps are the channels the day's tap map gives them: the Tap map tab of the day workbook (<day>/<day>.xlsx,
 `day_tap_map`), which the recorder, the live contour and Run Check all read, so a channel changed there on the day is
@@ -53,7 +54,16 @@ ADC_GAIN: int = 32  # set in the firmware (GAIN_32_ALL): +-39 mV input range
 ADC_VREF_V: float = 1.25  # the sensor boards' external reference, half the 2.5 V excitation
 ADC_FULL_SCALE: int = 2**23 - 1  # a channel at +-this is off-scale (nothing attached, or a broken sensor)
 OFF_SCALE_FRACTION: float = 0.99  # a mean beyond this fraction of full scale counts as off-scale
+# A tap marked broken by hand: its Responds cell in the day workbook's Tap map tab (a tap that drifts, say). It is
+# drawn as broken and left out of the mean, like an off-scale one; its raw channel is still recorded
+BROKEN_MARKS: frozenset[str] = frozenset({"no", "broken", "x", "✗", "✘", "☒"})
 VOLTS_PER_CODE: float = ADC_VREF_V / (ADC_GAIN * 2**23)
+# Channels whose bridge reaches the ADC the other way round (its + and - outputs swapped), on every ADC of both
+# boards: a pressure rise reads negative there. Seen in the wind-off offsets (alternating + - + - + - over
+# channels 1-6, 6 Dec 2026) and wind on (8 Dec 2026, runs B4-B8: every mirror pair read equal and opposite, the
+# even channel the wrong way for upper-skin suction and lower-skin pressure; with these flipped, 20 of 24 pairs
+# agree, the other four under 10 Pa). TODO: confirm by blowing on an odd and an even channel's tap (both read +)
+REVERSED_CHANNELS: frozenset[int] = frozenset({2, 4, 6})
 TAP_RATE_HZ: int = 500  # the firmware's 'P <hz>': the ADCs' data rate (250 or 500; 1000 is too fast for its loop)
 ZERO_S: float = 2.0  # how long a wind-off zero averages
 
@@ -82,6 +92,11 @@ class TapChannel:
     adc: int  # 1-4 on the board
     channel: int  # 0-7
     confirmed: bool  # the tap map's mapping column says it was checked
+
+    @property
+    def sign(self) -> int:
+        """-1 where the bridge is wired the other way round (REVERSED_CHANNELS), else +1."""
+        return -1 if self.channel in REVERSED_CHANNELS else 1
 
     @property
     def raw(self) -> int:
@@ -154,6 +169,7 @@ class TapMap:
     y: NDArray[np.float64]
     surface: NDArray[np.int64]
     group: tuple[str, ...]
+    broken: tuple[bool, ...] = ()  # marked broken by hand (the Responds column); empty: none
 
     @property
     def index(self) -> NDArray[np.int64]:
@@ -167,10 +183,20 @@ class TapMap:
         return tuple(f"{'left' if y < 0 else 'right'} {skin[int(s)]} {g}, {c.board}{c.adc} ch{c.channel}"
                      for y, s, g, c in zip(self.y, self.surface, self.group, self.channels, strict=True))
 
+    @property
+    def signs(self) -> NDArray[np.float64]:
+        """Each tap's sign (n_taps,): -1 on a reversed channel (REVERSED_CHANNELS)."""
+        return np.array([c.sign for c in self.channels], dtype=np.float64)
+
+    @property
+    def marked_ok(self) -> NDArray[np.bool_]:
+        """False for a tap marked broken by hand (n_taps,)."""
+        return np.array([not b for b in self.broken] if self.broken else [True] * len(self.channels))
+
     def summary(self) -> dict[str, Any]:
-        """What a run's meta.json keeps: where it came from and each tap's channel."""
+        """What a run's meta.json keeps: where it came from, each tap's channel and the taps marked broken."""
         return {"source": self.source, "channels": [str(c) for c in self.channels],
-                "raw": self.index.tolist()}
+                "raw": self.index.tolist(), "broken": [n + 1 for n, b in enumerate(self.broken) if b]}
 
 
 @cache
@@ -192,7 +218,9 @@ def _read_tap_map(workbook: Path, _modified: float) -> TapMap:
                   x=np.array([float(str(r[at["x CFD (mm)"]])) / 1e3 for r in taps]),
                   y=np.array([float(str(r[at["y CFD (mm)"]])) / 1e3 for r in taps]),
                   surface=np.array([SKINS[str(r[at["Skin"]]).strip().lower()] for r in taps], dtype=np.int64),
-                  group=tuple(str(r[at["Group"]] or "").strip() for r in taps))
+                  group=tuple(str(r[at["Group"]] or "").strip() for r in taps),
+                  broken=tuple(str(r[headers.index("Responds")] or "").strip().lower() in BROKEN_MARKS
+                               if "Responds" in headers else False for r in taps))
 
 
 def read_tap_map(workbook: Path) -> TapMap:
@@ -262,17 +290,19 @@ class TapCalibration:
         return raw * VOLTS_PER_CODE - self._zero_v
 
     def working(self, raw: NDArray[np.float64]) -> NDArray[np.bool_]:
-        """Which taps read on-scale (n_taps,): an off-scale channel is a broken or unplugged sensor. raw (N_RAW,)."""
-        return np.abs(raw[self._taps]) < OFF_SCALE_FRACTION * ADC_FULL_SCALE
+        """Which taps are working (n_taps,): on-scale (an off-scale channel is a broken or unplugged sensor) and not
+        marked broken in the Tap map tab (e.g. one that drifts). raw (N_RAW,)."""
+        return (np.abs(raw[self._taps]) < OFF_SCALE_FRACTION * ADC_FULL_SCALE) & self.tap_map.marked_ok
 
     def pascals(self, raw: NDArray[np.float64]) -> NDArray[np.float64]:
         """The taps in layout order [Pa]; raw (..., N_RAW) -> (..., n_taps). Without a zero the sensor offsets
         (several mV, kPa) swamp the reading."""
-        return self.volts(raw)[..., self._taps] / CONFIG.rig.tap_sensitivity_v_per_pa
+        return self.volts(raw)[..., self._taps] * self.tap_map.signs / CONFIG.rig.tap_sensitivity_v_per_pa
 
 
 def raw_from_pascals(p: NDArray[np.float64]) -> NDArray[np.int32]:
     """The codes a perfect, zero-offset sensor would give: the mock PCB's frames. p (n, n_taps) -> (n, N_RAW)."""
     raw = np.zeros((len(p), N_RAW), dtype=np.float64)
-    raw[:, tap_index()] = p * CONFIG.rig.tap_sensitivity_v_per_pa / VOLTS_PER_CODE
+    signs = np.array([c.sign for c in tap_channels()], dtype=np.float64)  # wired as the real boards are
+    raw[:, tap_index()] = p * signs * CONFIG.rig.tap_sensitivity_v_per_pa / VOLTS_PER_CODE
     return np.clip(np.round(raw), -ADC_FULL_SCALE - 1, ADC_FULL_SCALE).astype(np.int32)

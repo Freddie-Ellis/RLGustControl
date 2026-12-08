@@ -37,6 +37,10 @@ type Clock = Callable[[], float]
 
 STAND_BAUD: int = 115200
 STAND_STATUS_MS: int = 50  # the stand's status stream period (firmware 'r <ms>')
+# No status line this long while the stand still talks and has just stopped (SETTLED / Locked): its stream is off
+# (a restart whose banner or 'r' went astray, 8 Dec 2026): ask again. Only then: anything sent mid-move aborts it
+STAND_STATUS_ASK_S: float = 1.0
+STAND_IDLE_MARKS: tuple[str, ...] = (",SETTLED", "[MOVE] Locked", "[HOME] Done")
 PCB_BAUD: int = 115200  # native USB ignores it
 PCB_STATUS_MS: int = 20  # the PCB's status stream period (firmware 'r <ms>'): the servo side's heartbeat
 PCB_LINE_MAX: int = 4096  # bytes without a newline: noise, thrown away
@@ -150,6 +154,7 @@ class SerialStand:
         self._rows: list[tuple[Any, ...]] = []
         self._log: deque[str] = deque(maxlen=STAND_LOG_LINES)
         self._running = True
+        self._last_status = clock()  # the last status line, or when the stream was last asked for
         self._thread = threading.Thread(target=self._read, name="stand-serial", daemon=True)
         self._thread.start()
         # Opening the port can leave a stray byte in the Uno's line buffer, which then spoils the first command
@@ -176,9 +181,16 @@ class SerialStand:
             row = parse_status(line, t)
             with self._lock:
                 if row is not None:
+                    self._last_status = t
                     self._rows.append(row)
                 else:
                     self._log.append(f"{t:9.2f}  {line}")
+            if row is None and t - self._last_status > STAND_STATUS_ASK_S and any(m in line for m in STAND_IDLE_MARKS):
+                with self._lock:
+                    self._log.append(f"{t:9.2f}  [recorder] no status lines while the stand talks: asking again "
+                                     f"(r {STAND_STATUS_MS})")
+                self._last_status = t
+                self._send(f"r {STAND_STATUS_MS}")
             # The board restarted (its status stream is off again), or a command arrived garbled (perhaps the 'r'
             # itself): ask for the stream again. Harmless if it is already on.
             if line.startswith(("=== Linear actuator", "[CMD] Not understood")):
@@ -278,6 +290,10 @@ PCB_HEAL_S: tuple[float, float, float, float] = (1.0, 3.0, 6.0, 15.0)  # quiet t
 PCB_RESET_USB_ID: tuple[int, int] = (0x1A86, 0x55D3)  # the dev kit's CH343 port (VID, PID): its RTS line resets the ESP32
 PCB_BOOT_S: float = 3.0  # after a reset the native USB port disappears and comes back
 PCB_TAP_ASK_S: float = 2.0  # no pressure frame this long while the board answers: ask for the stream again
+PCB_STATUS_ASK_S: float = 1.0  # no status line this long while other lines come (pressure frames): send the setup again
+# Between the setup commands: sent in one burst while the board streams pressures, its USB input overflowed and lost
+# some (8 Dec 2026: the watchdog pulses and "r 20" never answered, so no status lines and every run paused)
+PCB_COMMAND_GAP_S: float = 0.01
 
 
 def pcb_reset_port() -> str | None:
@@ -331,6 +347,7 @@ class SerialPcb:
         self._log: deque[str] = deque(maxlen=STAND_LOG_LINES)
         self._serial = self._open()
         self._last_line = clock()
+        self._last_status = clock()  # the last status line, or when the setup was last sent again for it
         self._last_tap = clock()  # the last pressure frame, or when the stream was last asked for
         self._tap_asks = 0
         self._stage = 0  # how far the healing has gone since the last line
@@ -368,12 +385,13 @@ class SerialPcb:
         """Each servo's limits, its power-up and watchdog pulses and the status stream: sent on connecting, after a
         reopen and after the board restarts. The limits go first, so the pulses are already inside them. A watchdog
         trip sends the surfaces flush (0 deg); a power-up parks them clear of the stops (CONFIG.rig.power_up_us)."""
-        for channel, (lo, hi) in enumerate(CONFIG.rig.servo_limits_us()):
-            self._send(f"L {channel} {lo} {hi}")
-        self._send("N " + " ".join(str(u) for u in CONFIG.rig.power_up_pulses()))
-        self._send("W " + " ".join(str(u) for u in CONFIG.rig.servo_us([0.0] * CONFIG.rig.n_surfaces)))
-        self._send(f"r {PCB_STATUS_MS}")
-        self._send(f"P {TAP_RATE_HZ}")
+        commands = [*(f"L {channel} {lo} {hi}" for channel, (lo, hi) in enumerate(CONFIG.rig.servo_limits_us())),
+                    "N " + " ".join(str(u) for u in CONFIG.rig.power_up_pulses()),
+                    "W " + " ".join(str(u) for u in CONFIG.rig.servo_us([0.0] * CONFIG.rig.n_surfaces)),
+                    f"r {PCB_STATUS_MS}", f"P {TAP_RATE_HZ}"]
+        for command in commands:
+            self._send(command)
+            time.sleep(PCB_COMMAND_GAP_S)
 
     def _note(self, text: str) -> None:
         with self._lock:
@@ -423,6 +441,7 @@ class SerialPcb:
         row = parse_pcb_status(line, t)
         with self._lock:
             if row is not None:
+                self._last_status = t
                 self._rows.append(row)
             elif line:
                 self._log.append(f"{t:9.2f}  {line}")
@@ -441,6 +460,12 @@ class SerialPcb:
             self._send(f"P {TAP_RATE_HZ}")
             self._last_tap = now
             self._tap_asks += 1
+        # The board answers (pressure frames) but sends no status lines: part of the setup was lost. Send it all again
+        if self._stage == 0 and now - self._last_status > PCB_STATUS_ASK_S:
+            self._note(f"no PCB status line for {now - self._last_status:.1f} s while it answers: sending the setup "
+                       "again (limits, neutral, watchdog, status, pressures)")
+            self._last_status = now
+            self._hello()
         if self._stage == 0 and quiet > ask:
             self._note(f"PCB quiet {quiet:.1f} s: asking for its status stream again")
             self._send(f"r {PCB_STATUS_MS}")
@@ -668,8 +693,10 @@ class NiDaq:
     def close(self) -> None:
         self._running.clear()
         self._thread.join(timeout=1.0)
-        self.task.stop()
-        self.task.close()
+        try:
+            self.task.stop()  # raises if the task already failed (a lost USB link): it must still be closed
+        finally:
+            self.task.close()  # releases the DAQ; skipped, the next recording finds it reserved (-50103)
 
 
 # ---- Opening devices from specs -------------------------------------------------------------------------------------
@@ -733,12 +760,23 @@ def open_devices(stand: str, pcb: str, daq: str, clock: Clock, daq_setup: DaqSet
         raise ValueError(f"the DAQ is {OFF!r}, {MOCK!r} or {NI!r}, not {daq!r}")
     if daq == NI and daq_setup is None:
         raise ValueError("the NI DAQ needs the day's setup (daq.json)")
-    the_stand: Stand = (OffDevice() if stand == OFF else MockStand(clock) if stand == MOCK  # type: ignore[assignment]
-                        else SerialStand(stand, clock))
-    rig = MockRig(clock, the_stand if isinstance(the_stand, MockStand) else None) if MOCK in (pcb, daq) else None
-    the_pcb: Pcb = (OffDevice() if pcb == OFF else MockPcb(rig) if pcb == MOCK  # type: ignore[assignment,arg-type]
-                    else SerialPcb(pcb, clock))
-    the_daq: Device = (OffDevice() if daq == OFF else NiDaq(daq_setup, clock) if daq == NI  # type: ignore[arg-type]
-                       else MockDaq(rig))  # type: ignore[arg-type]
+    opened: list[Device] = []  # closed again if a later one fails, or its port stays taken until the app closes
+    try:
+        the_stand: Stand = (OffDevice() if stand == OFF else MockStand(clock)  # type: ignore[assignment]
+                            if stand == MOCK else SerialStand(stand, clock))
+        opened.append(the_stand)
+        rig = MockRig(clock, the_stand if isinstance(the_stand, MockStand) else None) if MOCK in (pcb, daq) else None
+        the_pcb: Pcb = (OffDevice() if pcb == OFF else MockPcb(rig) if pcb == MOCK  # type: ignore[assignment,arg-type]
+                        else SerialPcb(pcb, clock))
+        opened.append(the_pcb)
+        the_daq: Device = (OffDevice() if daq == OFF else NiDaq(daq_setup, clock) if daq == NI  # type: ignore[arg-type]
+                           else MockDaq(rig))  # type: ignore[arg-type]
+    except Exception:
+        for device in reversed(opened):
+            try:
+                device.close()
+            except Exception as error:  # closing the others must not hide why opening failed
+                print(f"closing {type(device).__name__}: {error}")
+        raise
     return Devices(stand=the_stand, pcb=the_pcb, daq=the_daq,
                    on={"stand": stand != OFF, "pcb": pcb != OFF, "taps": pcb != OFF, "daq": daq != OFF})

@@ -62,8 +62,8 @@ class DaqSetup(BaseModel):
     """The day's DAQ and load cell setup (<day>/daq.json). Defaults are placeholders to fill in on the day."""
     device: str = Field("Dev1", description="the USB-6212's name in NI MAX (Dev1, serial 32501644, 8 Dec 2026)")
     bridges: list[str] = Field([f"ai{k}" for k in range(N_BRIDGES)],
-                               description="TODO: the input each load cell output is on, in its own order "
-                                           "Fx, Fy, Fz, Mx, My, Mz")
+                               description="the AI input of each ATI gauge output SG0 .. SG5, in order (the .cal "
+                                           "matrix's columns). ai0 .. ai5, 8 Dec 2026")
     terminal: Literal["diff", "rse", "nrse"] = "diff"
     range_v: float = Field(10.0, description="input range +- [V]: the amplifier's output range")
     rate_hz: float = Field(1000.0, description="samples per second per input")
@@ -75,7 +75,8 @@ class DaqSetup(BaseModel):
     temp_c_per_v: float | None = None
     temp_offset_c: float = 0.0
     calibration: list[list[float]] | None = Field(
-        None, description="TODO: the 6x6 matrix from the certificate: load cell outputs [N, N m] = C volts")
+        None, description="loads Fx .. Tz [N, N m] = C gauge volts: the ATI .cal file's UserAxis matrix "
+                          "(python -m src.hw.tunnel.ati_cal FT<serial>.cal; FT56924, calibrated 27 Jan 2025)")
     axes: list[list[float]] = Field(
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         description="TODO: R, the load cell's axes in the model's (x aft, y right, z up): push the model to find it")
@@ -83,8 +84,9 @@ class DaqSetup(BaseModel):
                                                      "(no inclinometer, 8 Dec 2026); correct alpha in post-processing "
                                                      "if it is found later")
     rating: list[float] | None = Field(
-        None, description="TODO: the load cell's rated range of each output, Fx, Fy, Fz [N], Mx, My, Mz [N m], from its "
-                          "datasheet: the live plots draw it and the abort level (ABORT_FRACTION of it)")
+        None, description="the load cell's calibrated range of each axis, Fx, Fy, Fz [N], Mx, My, Mz [N m]: SI-20-1 is "
+                          "20, 20, 60, 1, 1, 1 (8 Dec 2026), the .cal file's max (ati_cal writes it). The live "
+                          "plots draw it and the abort level (ABORT_FRACTION of it)")
 
     @property
     def calibrated(self) -> bool:
@@ -169,15 +171,21 @@ class LoadCell:
                   ([] if self.tare is not None else ["a wind-off tare"])
         return "" if not missing else f"no loads yet: {', '.join(missing)} (daq.json, or a tare run)"
 
+    @property
+    def tared(self) -> bool:
+        return self.tare is not None
+
     def model_alpha(self, stand_alpha_deg: float | None) -> float | None:
         return None if stand_alpha_deg is None else stand_alpha_deg + self.setup.alpha_offset_deg
 
     def loads(self, volts: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64] | None:
         """The six loads (n, 6: Fx, Fy, Fz [N], Mx, My, Mz [N m]) from the bridges' volts (n, N_BRIDGES) at the
-        model's alpha (n,; NaN if unknown), or None if not ready."""
-        if self._c is None or self.tare is None:
+        model's alpha (n,; NaN if unknown), or None without the calibration. Without a tare they are untared (the
+        model's weight and the gauges' offsets in them): `tared` says which."""
+        if self._c is None:
             return None
-        cell = (volts - self.tare.at(alpha_deg)) @ self._c.T
+        zero = 0.0 if self.tare is None else self.tare.at(alpha_deg)
+        cell = (volts - zero) @ self._c.T
         return np.hstack([cell[:, :3] @ self._r.T, cell[:, 3:] @ self._r.T])
 
 

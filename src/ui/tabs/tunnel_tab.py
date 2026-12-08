@@ -51,7 +51,7 @@ from src.data.tunnel import meta
 from src.hw.tunnel import schedule, wing_model
 from src.hw.tunnel.day import DAYS_DIR, DayPaths
 from src.hw.tunnel.devices import MOCK, NI, OFF, ni_present, serial_ports
-from src.hw.tunnel.loadcell import ABORT_FRACTION, LOAD_COLUMNS, read_setup, tare_from_run
+from src.hw.tunnel.loadcell import ABORT_FRACTION, BRIDGE_COLUMNS, LOAD_COLUMNS, read_setup, tare_from_run
 from src.hw.tunnel.taps import day_tap_map
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
@@ -216,7 +216,8 @@ class TunnelTab(QWidget):
         self.p_cmd = self._plot(1, "surface cmd [deg]")
         self.p_force = self._plot(2, "forces [N]")  # forces and moments apart: each axis scales to its own
         self.p_moment = self._plot(3, "moments [N m]")
-        self.p_taps = self._plot(4, "taps mean, q [Pa]")
+        self.p_volts = self._plot(4, "load cell [V]")  # its raw gauge volts: live with or without a calibration
+        self.p_taps = self._plot(5, "taps mean, q [Pa]", times=True)
         self.steady_curve = self.p_alpha.plot(pen=None, fillLevel=0, brush=STEADY_BRUSH)
         self.alpha_curve = self.p_alpha.plot(pen=series_pen(0, 2), name="measured")
         self.alpha_target_curve = self.p_alpha.plot(pen=series_pen(0, 1, dashed=True), name="target")
@@ -230,7 +231,9 @@ class TunnelTab(QWidget):
             "lift": self.p_force.plot(pen=series_pen(6, 2, dashed=True), name="lift"),
             "drag": self.p_force.plot(pen=series_pen(8, 2, dashed=True), name="drag"),
             **{c: self.p_moment.plot(pen=series_pen(k), name=c) for k, c in enumerate(("mx", "my", "mz"))},
+            **{c: self.p_volts.plot(pen=series_pen(k), name=f"{c} (ai{k})") for k, c in enumerate(BRIDGE_COLUMNS)},
         }
+        self.p_volts.legend.setColumnCount(2)
         self.limit_lines: list[pg.InfiniteLine] = []  # the load cell's rating (red dashed) and the abort level (dotted)
         self.drawn_rating: list[float] | None = None
         self.titles: dict[int, tuple[str, tuple[int, int, int]]] = {}  # each load plot's title as shown
@@ -285,17 +288,21 @@ class TunnelTab(QWidget):
             self.daq_port.setCurrentText(NI)
         self._set_enabled(None)
 
-    def _plot(self, row: int, label: str) -> pg.PlotItem:
+    def _plot(self, row: int, label: str, times: bool = False) -> pg.PlotItem:
         plot = self.plots.addPlot(row=row, col=0)
         plot.setLabel("left", label)
         plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" rescaling of a flat trace
-        plot.setMouseEnabled(x=False, y=True)  # time always follows the last PLOT_WINDOW_S
+        # No mouse zoom: time follows the last PLOT_WINDOW_S, and y always fits the data. A wheel over a plot used to
+        # zoom its y and switch auto-range off, leaving the traces off-screen with only noise spikes poking in as dots
+        plot.setMouseEnabled(x=False, y=False)
+        plot.hideButtons()  # the "A" (auto-range) button: nothing can switch it off now
+        plot.enableAutoRange(y=True)
         corner_legend(plot)
         # About one point per pixel, not all PLOT_WINDOW_S x 100 Hz of them: the same picture, a fraction of the
         # drawing (the live plots redraw 10 times a second, beside the recorder)
         plot.setDownsampling(auto=True, mode="peak")
         plot.setClipToView(True)
-        if row < 4:  # the times once, under the bottom plot: the others keep their height for data, and the hidden
+        if not times:  # the times once, under the bottom plot: the others keep their height for data, and the hidden
             plot.hideAxis("bottom")  # axes are not drawn at all (redrawing them was a third of the plots' cost)
         if row:
             plot.setXLink(self.p_alpha)
@@ -595,7 +602,10 @@ class TunnelTab(QWidget):
         for k, curve in enumerate(self.cmd_curves):
             curve.setData(t, p["cmd"][:, k])
         for column, curve in self.load_curves.items():
-            curve.setData(t, p[column], connect="finite")
+            # the DAQ's blocks land on about every other tick (it is read every NI_READ_S): join the ticks that
+            # have loads, or the line breaks at every empty tick and shows as dots
+            has = np.isfinite(p[column])
+            curve.setData(t[has], p[column][has])
         self.taps_curve.setData(t, p["taps_mean"], connect="finite")
         self.taps_rolling_curve.setData(t, p["taps_rolling"], connect="finite")
         self.q_curve.setData(t, p["q"], connect="finite")

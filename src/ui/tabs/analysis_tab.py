@@ -18,12 +18,14 @@ The plots are free: wheel to zoom, drag to pan, right-click for axis ranges, log
 Display only: src/data/analysis.py reads the data, pairs it up and grids it.
 """
 
+import json
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pyqtgraph as pg
-from qtpy.QtCore import QPoint, Qt, QTimer, Signal
+from pydantic import BaseModel, ValidationError
+from qtpy.QtCore import QPoint, QSettings, Qt, QTimer, Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -55,6 +57,32 @@ STYLES = ("auto", "lines", "points")
 GROUPS = ("auto", "each run apart", "runs together")  # auto: apart over time, together against anything else
 CONTOUR_MAP = pg.colormap.get("viridis")
 MUTED = "color: grey"
+REMEMBER_MS = 1000  # the view is remembered once it has stopped changing this long
+SETTINGS = ("RLGustControl", "analysis")  # where the view is remembered between starts (this computer only)
+VIEWS_DIR = "analysis_views"  # in the day folder: views saved by name (Save view...)
+
+
+class PanelState(BaseModel):
+    """One plot's choices: what it shows and how (to remember it, or save it in a view)."""
+    kind: str = "lines"
+    x: str = analysis.TIME
+    ys: list[str] = []  # lines: the y columns; contour: [y, z]
+    style: str = "auto"
+    group: str = "auto"
+    points: bool = True
+
+
+class ViewState(BaseModel):
+    """The whole tab: the day, source, runs and every plot; remembered between starts and saved by Save view."""
+    day: str = ""
+    source: str = "tick"
+    steady_only: bool = False
+    run_filter: str = ""
+    runs: list[str] = []
+    link_x: bool = True
+    light: bool = False
+    panels: list[PanelState] = [PanelState(x=x, ys=ys) for x, ys in DEFAULT_PLOTS]
+    heights: list[int] = []  # each plot's height [px] (the bars between them)
 
 
 class ColumnList(QWidget):
@@ -224,6 +252,21 @@ class PlotPanel(QWidget):
         self.theme = theme
         self.changed.emit()
 
+    def state(self) -> PanelState:
+        ys = list(self.ys.ticked) if self.kind == "lines" else [self.y.wanted, self.z.wanted]
+        return PanelState(kind=self.kind, x=self.x.wanted, ys=ys, style=self.style.currentText(),
+                          group=self.group.currentText(), points=self.points.isChecked())
+
+    @staticmethod
+    def from_state(state: PanelState) -> "PlotPanel":
+        panel = PlotPanel(state.kind, state.x, state.ys)
+        if state.style in STYLES:
+            panel.style.setCurrentText(state.style)
+        if state.group in GROUPS:
+            panel.group.setCurrentText(state.group)
+        panel.points.setChecked(state.points)
+        return panel
+
     def export(self, kind: str, path: Path | None = None) -> None:
         """Save the plot as it looks (PNG at report_style.EXPORT_WIDTH_PX wide, or SVG); asks where if no path."""
         if path is None:
@@ -327,6 +370,10 @@ class AnalysisTab(QWidget):
         self._load_timer.setSingleShot(True)
         self._load_timer.setInterval(LOAD_MS)
         self._load_timer.timeout.connect(self._load)
+        self._remember_timer = QTimer(self)
+        self._remember_timer.setSingleShot(True)
+        self._remember_timer.setInterval(REMEMBER_MS)
+        self._remember_timer.timeout.connect(self.remember)
 
         self.day = QLineEdit(str(self.paths.root))
         self.day.editingFinished.connect(self.refresh)
@@ -385,6 +432,13 @@ class AnalysisTab(QWidget):
         self.link_x.setChecked(True)
         self.link_x.setToolTip("plots with the same x zoom and pan together")
         self.link_x.toggled.connect(lambda _: self._link())
+        save_view = QPushButton("Save view...")
+        save_view.setToolTip("save this whole setup (runs, plots, columns) under a name, to open again later; the "
+                             "tab also remembers its last setup by itself between starts")
+        save_view.clicked.connect(self._save_view)
+        open_view = QPushButton("Open view...")
+        open_view.setToolTip("open a saved setup")
+        open_view.clicked.connect(self._open_view)
         hint = QLabel("wheel: zoom   drag: pan   right-click: axes, log, export   A: fit")
         hint.setStyleSheet(MUTED)
         tools = QHBoxLayout()
@@ -393,10 +447,13 @@ class AnalysisTab(QWidget):
         tools.addWidget(self.link_x)
         tools.addWidget(self.light)
         tools.addWidget(export_all)
+        tools.addWidget(save_view)
+        tools.addWidget(open_view)
         tools.addStretch(1)
         tools.addWidget(hint)
         self.stack = QSplitter(Qt.Orientation.Vertical)
         self.stack.setChildrenCollapsible(False)
+        self.stack.splitterMoved.connect(lambda *_: self._remember_timer.start())
         right = QWidget()
         main = QVBoxLayout(right)
         main.setContentsMargins(0, 0, 0, 0)
@@ -416,14 +473,14 @@ class AnalysisTab(QWidget):
         layout.addLayout(top)
         layout.addWidget(split, stretch=1)
 
-        for x, ys in DEFAULT_PLOTS:
-            self._add_panel("lines", x, ys)
-        self.refresh()
+        self.run_filter.textChanged.connect(lambda _: self._remember_timer.start())
+        self.link_x.toggled.connect(lambda _: self._remember_timer.start())
+        self.restore(self.remembered(), light=False)  # the light look follows the whole UI's (mainwindow) at start
 
-    def refresh(self) -> None:
-        """Re-read the day's runs (keeping the ticks)."""
+    def refresh(self, chosen_runs: list[str] | None = None) -> None:
+        """Re-read the day's runs (keeping the ticks, or ticking `chosen_runs`)."""
         self.paths = DayPaths(Path(self.day.text()))
-        chosen = set(self._chosen())
+        chosen = set(self._chosen() if chosen_runs is None else chosen_runs)
         self.runs.blockSignals(True)
         self.runs.clear()
         for run in self.paths.recorded_runs():
@@ -482,6 +539,7 @@ class AnalysisTab(QWidget):
         for panel in self.panels:
             panel.set_columns(columns)
         self._draw_all()
+        self._remember_timer.start()
 
     def _theme(self) -> Theme:
         return LIGHT if self.light.isChecked() else DARK
@@ -500,8 +558,8 @@ class AnalysisTab(QWidget):
                 panel.export(kind, Path(folder) / f"plot_{k}.{kind}")
         self.note.setText(f"{len(self.panels)} plot(s) saved to {folder}")
 
-    def _add_panel(self, kind: str, x: str, ys: list[str]) -> None:
-        panel = PlotPanel(kind, x, ys)
+    def _add_panel(self, kind: str, x: str, ys: list[str], state: PanelState | None = None) -> None:
+        panel = PlotPanel(kind, x, ys) if state is None else PlotPanel.from_state(state)
         panel.theme = self._theme()
         panel.changed.connect(lambda: self._draw(panel))
         panel.removed.connect(self._remove_panel)
@@ -515,10 +573,12 @@ class AnalysisTab(QWidget):
         panel.setParent(None)
         panel.deleteLater()
         self._link()
+        self._remember_timer.start()
 
     def _draw(self, panel: PlotPanel) -> None:
         panel.draw(self.frame)
         self._link()
+        self._remember_timer.start()
 
     def _draw_all(self) -> None:
         for panel in self.panels:
@@ -534,3 +594,75 @@ class AnalysisTab(QWidget):
                 continue
             lead = first.setdefault(panel.x.currentText(), panel.plot)
             panel.plot.setXLink(lead if self.link_x.isChecked() and lead is not panel.plot else None)
+
+    # ---- remembering and saving the view ---------------------------------------------------------------------------
+
+    def state(self) -> ViewState:
+        return ViewState(day=self.day.text(), source=str(self.source.currentData()),
+                         steady_only=self.steady_only.isChecked(), run_filter=self.run_filter.text(),
+                         runs=self._chosen(), link_x=self.link_x.isChecked(), light=self.light.isChecked(),
+                         panels=[p.state() for p in self.panels], heights=self.stack.sizes())
+
+    def restore(self, state: ViewState, light: bool = True) -> None:
+        """Set the tab to a view: its day, source, runs and plots (and its light look, if `light`)."""
+        for panel in list(self.panels):
+            self.panels.remove(panel)
+            panel.setParent(None)
+            panel.deleteLater()
+        for widget, on in ((self.steady_only, state.steady_only), (self.link_x, state.link_x)):
+            widget.blockSignals(True)
+            widget.setChecked(on)
+            widget.blockSignals(False)
+        if state.day:
+            self.day.setText(state.day)
+        index = self.source.findData(state.source)
+        self.source.setCurrentIndex(max(index, 0))
+        self.run_filter.blockSignals(True)
+        self.run_filter.setText(state.run_filter)
+        self.run_filter.blockSignals(False)
+        if light:
+            self.light.blockSignals(True)
+            self.light.setChecked(state.light)
+            self.light.blockSignals(False)
+        for panel_state in state.panels:
+            self._add_panel(panel_state.kind, panel_state.x, panel_state.ys, panel_state)
+        self.refresh(state.runs)
+        if len(state.heights) == len(self.panels):
+            QTimer.singleShot(0, lambda: self.stack.setSizes(state.heights))  # once laid out
+
+    @staticmethod
+    def remembered() -> ViewState:
+        """The view the tab had when last used (the defaults the first time, or if it cannot be read)."""
+        text = QSettings(*SETTINGS).value("view", "")
+        try:
+            return ViewState.model_validate_json(str(text)) if text else ViewState()
+        except ValidationError:
+            return ViewState()
+
+    def remember(self) -> None:
+        """Keep the view for the next start (it is kept as it changes; the main window also calls this on close)."""
+        QSettings(*SETTINGS).setValue("view", self.state().model_dump_json())
+
+    def _views_dir(self) -> Path:
+        return self.paths.root / VIEWS_DIR
+
+    def _save_view(self) -> None:
+        folder = self._views_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        text, _ = QFileDialog.getSaveFileName(self, "Save view", str(folder / "view.json"), "Analysis view (*.json)")
+        if text:
+            Path(text).write_text(json.dumps(self.state().model_dump(), indent=1))
+            self.note.setText(f"view saved: {Path(text).name}")
+
+    def _open_view(self) -> None:
+        folder = self._views_dir() if self._views_dir().is_dir() else self.paths.root
+        text, _ = QFileDialog.getOpenFileName(self, "Open view", str(folder), "Analysis view (*.json)")
+        if not text:
+            return
+        try:
+            state = ViewState.model_validate_json(Path(text).read_text())
+        except (OSError, ValidationError) as error:
+            self.note.setText(f"could not open {Path(text).name}: {error}")
+            return
+        self.restore(state)
+        self.note.setText(f"view opened: {Path(text).name}")

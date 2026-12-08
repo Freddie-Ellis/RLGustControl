@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
         if not self.session.shutdown() or not self.tunnel.shutdown():
             event.ignore()
             return
+        self.analysis.remember()
         super().closeEvent(event)
 
     def _launch_profiler(self) -> None:

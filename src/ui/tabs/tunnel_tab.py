@@ -50,8 +50,8 @@ from src.config import CONFIG
 from src.data.tunnel import meta
 from src.hw.tunnel import schedule, wing_model
 from src.hw.tunnel.day import DAYS_DIR, DayPaths
-from src.hw.tunnel.devices import MOCK, NI, OFF, serial_ports
-from src.hw.tunnel.loadcell import ABORT_FRACTION, LOAD_COLUMNS, tare_from_run
+from src.hw.tunnel.devices import MOCK, NI, OFF, ni_present, serial_ports
+from src.hw.tunnel.loadcell import ABORT_FRACTION, LOAD_COLUMNS, read_setup, tare_from_run
 from src.hw.tunnel.taps import day_tap_map
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.recorder import PLOT_WINDOW_S, Recorder, RunInputs, Snapshot
@@ -281,6 +281,8 @@ class TunnelTab(QWidget):
         self._timer.timeout.connect(self._poll)
         self._timer.start(POLL_MS)
         self._load_plan()
+        if ni_present(read_setup(DayPaths()).device):  # the NI DAQ plugged in: read it
+            self.daq_port.setCurrentText(NI)
         self._set_enabled(None)
 
     def _plot(self, row: int, label: str) -> pg.PlotItem:

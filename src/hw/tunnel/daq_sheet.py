@@ -71,8 +71,11 @@ STAND: dict[str, dict[str, str]] = {
 
 LOAD_CELL = {
     f"lc_{k}": {
-        "device": "NI USB-6251 BNC (16-bit, 1.25 MS/s, 8 differential AI on BNC; USB-B into a USB-A port)",
-        "channel": "TODO: which AI (AI0..AI7) each bridge is on (<day>/daq.json bridges)",
+        "device": "NI USB-6212 'Dev1' (serial 32501644; 16-bit, 400 kS/s aggregate, 8 differential / 16 single-ended AI; "
+                  "USB bus-powered)",
+        "channel": f"AI{k} differential (AI{k}+ / AI{k + 8} as AI{k}-): AI0..AI5 each read a steady -0.075 V "
+                   "(0.3 mV rms) wind off, AI6/AI7 float (8 Dec 2026). TODO: which output is on which AI (push the "
+                   "model), <day>/daq.json bridges",
         "resolution": "16-bit",
         "sample rate": "1000 per input (daq.json rate_hz), hardware-timed",
         "saved at": "every sample, raw volts (daq/*.parquet lc_0..lc_5); per tick: their means, the tared loads in "
@@ -80,11 +83,13 @@ LOAD_CELL = {
         "calibration": "TODO: the 6x6 matrix from the certificate, the axes (push the model), "
                        "the alpha offset: <day>/daq.json. Wind-off tare against alpha from a tare run",
         "code": "src/hw/tunnel/devices.py NiDaq -> src/hw/tunnel/loadcell.py",
+        "notes": "8 Dec 2026: NI error -50808 (USB transfer failed) came from a bad USB cable; a new cable fixed it. "
+                 "If it comes back, check the cable first, and tie it down",
     } for k in range(6)
 }
 TUNNEL = {
-    "q": {"device": "NI USB-6251 BNC, if the tunnel's q signal is plugged into an AI (TODO)"},
-    "temp_c": {"device": "NI USB-6251 BNC, if a temperature signal is plugged in (TODO); else entered per run "
+    "q": {"device": "NI USB-6212, if the tunnel's q signal is plugged into an AI (TODO)"},
+    "temp_c": {"device": "NI USB-6212, if a temperature signal is plugged in (TODO); else entered per run "
                          "(Wind Tunnel Test tab)"},
 }
 
@@ -216,8 +221,8 @@ CHANNELS: dict[str, dict[str, str]] = {**TIME, **STAND, **TUNNEL, **LOAD_CELL, *
 TIMING: dict[str, dict[str, str]] = {
     "DAQ sample rate (taps, load cell)": {
         "F": "Taps: 500 Hz, every ADC conversion of all 64 channels streamed raw over the PCB's USB (firmware "
-             "'P 500'; at 1000 Hz the ESP32 kept up with only ~860 frames/s, 6 Dec 2026). The NI USB-6251 has the "
-             "load cell (and q, temperature if plugged in). TODO: its rate",
+             "'P 500'; at 1000 Hz the ESP32 kept up with only ~860 frames/s, 6 Dec 2026). The NI USB-6212 has the "
+             "load cell (and q, temperature if plugged in): 1000 Hz per input, hardware-timed (daq.json rate_hz)",
     },
     "Actuator delay": {"F": "Board guide: a command lands within one 20 ms PWM frame. TODO: measure (run A4, filmed in slow motion)"},
     "Servo lag (time constant)": {

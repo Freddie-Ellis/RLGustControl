@@ -102,12 +102,15 @@ const int32_t MAX_PULSES    = (int32_t)(STROKE_MAX_MM * PULSES_PER_MM + 0.5f);
 // ------------------------------------------------------------------
 // Control tuning (1 pulse = about 0.1 mm)
 // ------------------------------------------------------------------
-const int32_t  COARSE_TOL_PULSES  = 10;     // ~1 mm
-const int32_t  FINE_TOL_PULSES    = 2;      // ~0.2 mm
-const uint8_t  FINE_MAX_NUDGES    = 20;
-const uint16_t NUDGE_MS_START     = 20;     // first nudge length
-const uint16_t NUDGE_MS_STEP      = 10;     // added if a nudge produced no motion
-const uint16_t NUDGE_MS_MAX       = 100;
+// The coarse move cuts the motor this far before the target and lets it coast
+// in. Learned from every coarse stop, per direction, starting from this guess.
+const int32_t  COAST_START_PULSES = 0;      // measured 8 Dec 2026: it stops dead (coasted 0)
+const int32_t  COAST_MAX_PULSES   = 30;
+const int32_t  FINE_TOL_PULSES    = 3;      // ~0.8 mm, 0.15-0.4 deg (each nudge is a relay spike)
+const uint8_t  FINE_MAX_NUDGES    = 5;      // few: every nudge switches a relay twice
+const uint16_t NUDGE_MS_START     = 50;     // first nudge: ~10 ms relay close + ~36 ms per pulse at full speed
+const uint16_t NUDGE_MS_STEP      = 25;     // added if a nudge produced no motion
+const uint16_t NUDGE_MS_MAX       = 150;
 const uint16_t SETTLE_QUIET_MS    = 150;    // no pulses for this long = stopped
 const uint16_t SETTLE_TIMEOUT_MS  = 1500;
 const uint16_t REVERSE_DEAD_MS    = 50;     // pause between opposite directions
@@ -157,14 +160,72 @@ void grabResetFlags() __attribute__((naked, used, section(".init0")));
 // Also grab DDRD: a real reset clears it, but a software crash that jumps back
 // to address 0 leaves pin 7 still set as an output by the previous run.
 uint8_t  bootDDRD    __attribute__((section(".noinit")));
+// And the stack pointer and the bytes above it, before the C runtime resets SP
+// and setup() reuses that memory. After a crash through a bad call or an
+// unhandled interrupt, the top two bytes are the code address it came from.
+const uint8_t BOOT_STACK_BYTES = 8;
+uint8_t  bootSPL     __attribute__((section(".noinit")));
+uint8_t  bootSPH     __attribute__((section(".noinit")));
+uint8_t  bootStack[BOOT_STACK_BYTES] __attribute__((section(".noinit")));
 void grabResetFlags() {
   __asm__ __volatile__(
-    "sts %0, r2\n\t"
-    "in r0, %2\n\t"
-    "sts %1, r0\n\t"
-    : "=m"(bootR2), "=m"(bootDDRD)
-    : "I"(_SFR_IO_ADDR(DDRD)));
+    "sts %[r2], r2\n\t"
+    "in r0, %[ddrd]\n\t"
+    "sts %[dd], r0\n\t"
+    "in r26, %[spl]\n\t"
+    "in r27, %[sph]\n\t"
+    "sts %[sl], r26\n\t"
+    "sts %[sh], r27\n\t"
+    "cpi r27, 1\n\t"              // SP below 0x100 is not RAM: copy nothing
+    "brlo 2f\n\t"
+    "adiw r26, 1\n\t"             // SP points at the next free byte
+    "ldi r30, lo8(%[stk])\n\t"
+    "ldi r31, hi8(%[stk])\n\t"
+    "ldi r24, %[n]\n\t"
+    "1: ld r0, X+\n\t"
+    "st Z+, r0\n\t"
+    "dec r24\n\t"
+    "brne 1b\n\t"
+    "2:\n\t"
+    : [r2] "=m"(bootR2), [dd] "=m"(bootDDRD), [sl] "=m"(bootSPL), [sh] "=m"(bootSPH)
+    : [ddrd] "I"(_SFR_IO_ADDR(DDRD)), [spl] "I"(_SFR_IO_ADDR(SPL)), [sph] "I"(_SFR_IO_ADDR(SPH)),
+      [stk] "i"(bootStack), [n] "M"(BOOT_STACK_BYTES));
 }
+
+// An interrupt with no handler: avr-libc would jump to 0 silently. Mark it
+// first, so the restart report can say so. The interrupted code's address is
+// left on the stack for grabResetFlags.
+#define BAD_ISR_MARK 0xB1   // a literal: the naked ISR's asm needs a constant
+volatile uint8_t badIsr __attribute__((section(".noinit")));
+ISR(BADISR_vect, ISR_NAKED) {
+  __asm__ __volatile__(
+    "ldi r24, %[mark]\n\t"
+    "sts %[flag], r24\n\t"
+    "jmp 0\n\t"
+    : [flag] "=m"(badIsr)
+    : [mark] "M"(BAD_ISR_MARK));
+}
+
+// ------------------------------------------------------------------
+// Crash log: the last relay switches and commands with their times, the last
+// moment the code was seen running, the Uno's 5V during the last move and the
+// encoder noise. Survives a restart and is printed after one, to tell a noise
+// spike from the motor (an event a few ms before the last sign of life) from
+// a code bug.
+// ------------------------------------------------------------------
+enum Event : uint8_t {
+  EV_NONE = 0, EV_CMD, EV_EXT_ON, EV_RET_ON, EV_EXT_OFF, EV_RET_OFF, EV_SETTLED, EV_FAULT
+};
+const uint8_t CRASH_EVENTS = 16;     // a power of two: the index wraps with the byte
+struct CrashLog {
+  uint32_t aliveUs;                  // micros() the last time the code was seen running
+  uint16_t vccMinMv, vccMaxMv;       // Uno 5V since the motor last started
+  uint32_t rawEdges, goodPulses;     // pin 2 edges and real pulses since boot, at aliveUs
+  uint8_t  head;
+  uint8_t  ev[CRASH_EVENTS];
+  uint32_t evUs[CRASH_EVENTS];
+};
+CrashLog crashLog __attribute__((section(".noinit")));
 
 // ------------------------------------------------------------------
 // Restart diagnostics: what the code was doing, and how close the stack came
@@ -280,11 +341,65 @@ uint32_t msSinceActivity() {
 }
 
 // ==================================================================
+// Crash log
+// ==================================================================
+void logEvent(uint8_t code) {
+  uint8_t i = crashLog.head % CRASH_EVENTS;
+  crashLog.ev[i] = code;
+  crashLog.evUs[i] = micros();
+  crashLog.head++;
+}
+
+// Uno 5V from the internal 1.1V bandgap against AVcc (the bandgap is only good
+// to about 10%, so trust the dips, not the absolute value). One conversion
+// takes ~110 us; each call reads the finished one and starts the next.
+const uint32_t BANDGAP_MV_X1024 = 1100UL * 1024UL;
+void startVcc() {
+  ADMUX = _BV(REFS0) | _BV(MUX3) | _BV(MUX2) | _BV(MUX1);
+  ADCSRA |= _BV(ADSC);
+}
+void resetVccRange() {
+  crashLog.vccMinMv = 0xFFFF;
+  crashLog.vccMaxMv = 0;
+}
+void sampleVcc() {
+  if (ADCSRA & _BV(ADSC)) return;    // still converting
+  uint16_t a = ADC;
+  if (a > 0) {
+    uint16_t mv = (uint16_t)(BANDGAP_MV_X1024 / a);
+    if (mv < crashLog.vccMinMv) crashLog.vccMinMv = mv;
+    if (mv > crashLog.vccMaxMv) crashLog.vccMaxMv = mv;
+  }
+  ADCSRA |= _BV(ADSC);
+}
+
+// Called from every busy loop (through serviceStatus) and from loop().
+void heartbeat() {
+  crashLog.aliveUs = micros();
+  noInterrupts();
+  crashLog.rawEdges = rawEdges;
+  crashLog.goodPulses = goodPulses;
+  interrupts();
+  sampleVcc();
+}
+
+void printVccRange() {
+  if (crashLog.vccMaxMv == 0) { Serial.println(F("no reading")); return; }
+  Serial.print(F("min "));
+  Serial.print(crashLog.vccMinMv / 1000.0f, 2);
+  Serial.print(F(" V, max "));
+  Serial.print(crashLog.vccMaxMv / 1000.0f, 2);
+  Serial.println(F(" V"));
+}
+
+// ==================================================================
 // Motor control (only one relay is ever energised)
 // ==================================================================
 void motorStop() {
   digitalWrite(RELAY_EXT_PIN, RELAY_OFF);
   digitalWrite(RELAY_RET_PIN, RELAY_OFF);
+  if (motorDir > 0) logEvent(EV_EXT_OFF);
+  if (motorDir < 0) logEvent(EV_RET_OFF);
   motorDir = 0;
 }
 
@@ -299,6 +414,8 @@ void motorRun(int8_t dir) {
 
   noInterrupts(); countDir = dir; interrupts();
 
+  resetVccRange();
+  logEvent(dir > 0 ? EV_EXT_ON : EV_RET_ON);
   if (dir > 0) digitalWrite(RELAY_EXT_PIN, RELAY_ON);
   else         digitalWrite(RELAY_RET_PIN, RELAY_ON);
   motorDir = dir;
@@ -316,6 +433,7 @@ void settle() {
     serviceStatus();
   }
   noInterrupts(); countDir = 0; interrupts();
+  logEvent(EV_SETTLED);
   where = was;
 }
 
@@ -424,6 +542,7 @@ void printStatus() {
 
 // Print a status line if the stream is on and one is due.
 void serviceStatus() {
+  heartbeat();
   if (statusMs == 0) return;
   uint32_t now = millis();
   if (now - lastStatusMs < statusMs) return;
@@ -514,8 +633,13 @@ bool homeActuator() {
 // ==================================================================
 // Positioning
 // ==================================================================
+int32_t coastPulses[2] = {COAST_START_PULSES, COAST_START_PULSES};   // [retract, extend]
+int32_t cutCount = 0;   // the count when driveTo last cut the motor
+
 // Run until the count is within `margin` of `target`. Used by moves and jogs.
-bool driveTo(int32_t target, int32_t margin) {
+// `travelLimit` faults past the software limits; an unhomed jog turns it off,
+// since its count means nothing (the stall check still stops it at a stop).
+bool driveTo(int32_t target, int32_t margin, bool travelLimit) {
   int32_t err = target - getCount();
   if (abs(err) <= margin) return true;
 
@@ -540,12 +664,13 @@ bool driveTo(int32_t target, int32_t margin) {
     if (dir < 0 && err >= -margin) break;
 
     const __FlashStringHelper *fault = nullptr;
-    if (c > MAX_PULSES + OVERTRAVEL_PULSES || c < -OVERTRAVEL_PULSES) {
+    if (travelLimit && (c > MAX_PULSES + OVERTRAVEL_PULSES || c < -OVERTRAVEL_PULSES)) {
       fault = F("[MOVE] FAULT: software travel limit. Re-home needed.");
     } else if (msSinceActivity() > STALL_MOVE_MS) {
       fault = F("[MOVE] FAULT: no encoder pulses. Re-home needed.");
     }
     if (fault != nullptr) {
+      logEvent(EV_FAULT);
       stopAndSettle();
       stopRequested = true;
       Serial.println(fault);
@@ -570,6 +695,7 @@ bool driveTo(int32_t target, int32_t margin) {
       return false;
     }
   }
+  cutCount = getCount();
   stopAndSettle();
   return true;
 }
@@ -587,7 +713,23 @@ bool moveToPulses(int32_t target) {
   }
 
   // ---------- Coarse ----------
-  if (!driveTo(target, COARSE_TOL_PULSES)) return false;
+  // Cut the motor the learned coast short of the target, then learn the coast
+  // again from what actually happened.
+  int8_t dir = (target > getCount()) ? 1 : -1;
+  int32_t &coast = coastPulses[dir > 0 ? 1 : 0];
+  int32_t before = getCount();
+  if (!driveTo(target, coast, true)) return false;
+  if (getCount() != before) {
+    int32_t seen = (getCount() - cutCount) * dir;   // pulses after the cut, + = same way
+    coast = constrain((coast + seen + 1) / 2, 0, COAST_MAX_PULSES);
+    Serial.print(F("[MOVE] Coarse done. err="));
+    Serial.print(target - getCount());
+    Serial.print(F(" pulses, coasted "));
+    Serial.print(seen);
+    Serial.print(F(", next cut "));
+    Serial.print(coast);
+    Serial.println(F(" early"));
+  }
 
   // ---------- Fine ----------
   uint16_t nudgeMs = NUDGE_MS_START;
@@ -640,9 +782,11 @@ void jog(int32_t n) {
   int32_t target = start + n;
   if (homed) target = constrain(target, 0, MAX_PULSES);
 
-  driveTo(target, 0);
+  driveTo(target, 0, homed);
   Serial.print(F("[JOG] Pulses moved: "));
   Serial.println(getCount() - start);
+  Serial.print(F("[JOG] Uno 5V during the jog: "));
+  printVccRange();
   printAoA(F("SETTLED"));
 }
 
@@ -851,6 +995,7 @@ void runSweep(char *args) {
 // ==================================================================
 void handleLine(char *s) {
   where = W_COMMAND;
+  logEvent(EV_CMD);
   // trim leading spaces
   while (*s == ' ') s++;
   if (*s == '\0') return;
@@ -885,6 +1030,8 @@ void handleLine(char *s) {
     Serial.print(F(" mm)  least free RAM so far: "));
     Serial.print(stackNeverUsed());
     Serial.println(F(" bytes"));
+    Serial.print(F("[POS] Uno 5V since the motor last started: "));
+    printVccRange();
     printAoA(F("SETTLED"));
     return;
   }
@@ -943,6 +1090,72 @@ void printResetCause(uint8_t f) {
   if (f & _BV(WDRF))  Serial.print(F("WATCHDOG "));
   if (f & _BV(PORF))  Serial.print(F("POWER-ON "));
   Serial.println();
+}
+
+const __FlashStringHelper *eventName(uint8_t e) {
+  switch (e) {
+    case EV_CMD:     return F("command received");
+    case EV_EXT_ON:  return F("relay 1 on (extend)");
+    case EV_RET_ON:  return F("relay 2 on (retract)");
+    case EV_EXT_OFF: return F("relay 1 off (extend stopped)");
+    case EV_RET_OFF: return F("relay 2 off (retract stopped)");
+    case EV_SETTLED: return F("motor settled");
+    case EV_FAULT:   return F("fault");
+    default:         return nullptr;
+  }
+}
+
+void printHexWord(uint16_t v) {
+  Serial.print(F("0x"));
+  for (int8_t shift = 12; shift >= 0; shift -= 4) Serial.print((v >> shift) & 0xF, HEX);
+}
+
+// The crash log left by the previous run (see CrashLog).
+void printCrashLog() {
+  Serial.println(F("!! Last events, ms before the code was last seen running:"));
+  for (uint8_t k = 0; k < CRASH_EVENTS; k++) {
+    uint8_t i = (crashLog.head + k) % CRASH_EVENTS;   // oldest first
+    const __FlashStringHelper *name = eventName(crashLog.ev[i]);
+    if (name == nullptr) continue;
+    Serial.print(F("!!   "));
+    Serial.print((int32_t)(crashLog.aliveUs - crashLog.evUs[i]) / 1000.0f, 2);
+    Serial.print(F(" ms  "));
+    Serial.println(name);
+  }
+  Serial.print(F("!! Uno 5V since the motor last started: "));
+  printVccRange();
+  Serial.print(F("!! Encoder pin 2 since the boot before: "));
+  Serial.print(crashLog.rawEdges);
+  Serial.print(F(" edges for "));
+  Serial.print(crashLog.goodPulses);
+  Serial.println(F(" real pulses (2 edges each; the rest is noise)"));
+  uint16_t sp = ((uint16_t)bootSPH << 8) | bootSPL;
+  Serial.print(F("!! Stack pointer at the crash: "));
+  printHexWord(sp);
+  Serial.print(F("  top bytes:"));
+  for (uint8_t k = 0; k < BOOT_STACK_BYTES; k++) {
+    Serial.print(' ');
+    if (bootStack[k] < 0x10) Serial.print('0');
+    Serial.print(bootStack[k], HEX);
+  }
+  Serial.println();
+  // A return address is pushed high byte last, so it reads high then low; it is
+  // a word address: doubled, it matches the addresses in the .elf.
+  uint16_t ret = ((((uint16_t)bootStack[0] << 8) | bootStack[1]) & 0x3FFF) * 2;
+  Serial.print(F("!! Came from (if through a bad call or interrupt): "));
+  printHexWord(ret);
+  Serial.println();
+  if (badIsr == BAD_ISR_MARK) {
+    Serial.println(F("!! Cause: an interrupt with no handler fired (it interrupted the address above)"));
+  }
+}
+
+void clearCrashLog() {
+  crashLog.head = 0;
+  for (uint8_t i = 0; i < CRASH_EVENTS; i++) crashLog.ev[i] = EV_NONE;
+  crashLog.aliveUs = micros();
+  resetVccRange();
+  badIsr = 0;
 }
 
 void setup() {
@@ -1006,6 +1219,7 @@ void setup() {
     Serial.print(F("!! Least free RAM before restart: "));
     Serial.print(prevLeastFree);
     Serial.println(F(" bytes (near 0 = ran out of memory)"));
+    printCrashLog();
     Serial.println(F("!! Position unknown: send 'h' before moving."));
   } else {
     Serial.print(F("Power-up: position assumed at the bottom stop ("));
@@ -1017,6 +1231,8 @@ void setup() {
   Serial.println(F(" deg"));
   Serial.println(F("Type an angle and press Enter, or a sweep like: s 0:5,2:5,4:10"));
   Serial.println(F("AOA,time_s,aoa_deg,state"));
+  clearCrashLog();
+  startVcc();
 }
 
 void loop() {

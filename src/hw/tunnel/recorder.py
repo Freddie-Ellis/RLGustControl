@@ -85,7 +85,9 @@ TAP_ROLLING_TICKS: int = 50  # the live mean-tap plot's rolling mean (0.5 s)
 PLOT_LOADS: list[str] = [*LOAD_COLUMNS, *FREESTREAM_COLUMNS]  # the live plots' loads: forces, moments, lift, drag
 PRESS_PA: float = 30.0  # a hand-pressed tap: moved at least this (noise is ~0.3 Pa)...
 PRESS_RATIO: float = 3.0  # ...and this many times more than any other tap
-ALPHA_TOL_DEG: float = 0.2  # TODO: the stand locks to ~0.2 mm; confirm on the rig. Reached alpha within this
+# Reached alpha within this. The stand firmware locks within FINE_TOL_PULSES = 3 (linactuator.ino), which is 0.15 deg
+# near 25 deg and 0.375 deg near -9.7 deg; the run records the measured alpha, so a lock anywhere in that is fine
+ALPHA_TOL_DEG: float = 0.4
 ALPHA_TIMEOUT_S: float = 180.0  # a stand move this long pauses the run
 STAND_RETRIES: int = 2  # re-sends of an alpha the stand stopped short of
 PLOT_WINDOW_S: float = 30.0  # what the snapshot keeps for live plots

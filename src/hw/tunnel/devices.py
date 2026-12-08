@@ -5,7 +5,7 @@
     pcb     the team's PCB (ESP32-S3, firmware src/hw/pcb), native USB: the 12 servo commands out (pulse widths,
             from CONFIG.rig's servo calibration), its status lines in (drain) and the raw pressure frames of all 64
             ADC channels in (drain_taps; calibrated in taps.py)
-    daq     the NI USB-6251 BNC (NiDaq, nidaqmx): the load cell's six outputs as raw volts (lc_0 .. lc_5), and q
+    daq     the NI USB-6212 (NiDaq, nidaqmx): the load cell's six outputs as raw volts (lc_0 .. lc_5), and q
             and air temperature if wired in; the day's setup is <day>/daq.json (src/hw/tunnel/loadcell.py, which also
             turns the volts into loads). Needs NI-DAQmx installed (python -m nidaqmx installdriver, as admin)
 
@@ -13,7 +13,7 @@ Every device timestamps what it receives on the recorder's session clock (second
 arrives, so the three streams line up. A device's `drain()` returns everything since the last call as a DataFrame with
 `t` first (None if nothing came).
 
-A device spec is "off", "mock", a serial port name ("COM5"), or for the DAQ NI ("NI USB-6251").
+A device spec is "off", "mock", a serial port name ("COM5"), or for the DAQ NI ("NI USB-6212").
 """
 
 import math
@@ -109,6 +109,15 @@ def serial_ports() -> list[str]:
     except ImportError:
         return []
     return sorted(p.device for p in list_ports.comports())
+
+
+def ni_present(device: str) -> bool:
+    """Whether NI-DAQmx sees `device` (e.g. "Dev1") plugged in. False without nidaqmx or its driver."""
+    try:
+        import nidaqmx.system
+        return device in nidaqmx.system.System.local().devices.device_names
+    except Exception:  # no nidaqmx, or no NI-DAQmx driver
+        return False
 
 
 # ---- Alpha stand ----------------------------------------------------------------------------------------------------
@@ -588,7 +597,7 @@ class MockDaq:
 # ---- NI DAQ (load cell) ---------------------------------------------------------------------------------------------
 
 class NiDaq:
-    """The NI USB-6251: every input of the day's DaqSetup, hardware-timed and continuous, collected by a thread every
+    """The NI USB-6212: every input of the day's DaqSetup, hardware-timed and continuous, collected by a thread every
     NI_READ_S. drain() gives t, the bridges' raw volts (lc_0 .. lc_5, the load cell's own order) and q [Pa] and temp_c
     if they are wired in. Each sample is timed back from when its block arrived, at the sample rate."""
 
@@ -667,7 +676,7 @@ class NiDaq:
 
 OFF: str = "off"
 MOCK: str = "mock"
-NI: str = "NI USB-6251"  # the DAQ: the NI board, read with nidaqmx (its setup from the day's daq.json)
+NI: str = "NI USB-6212"  # the DAQ: the NI board, read with nidaqmx (its setup from the day's daq.json)
 
 
 class OffDevice:

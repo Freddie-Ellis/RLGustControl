@@ -60,7 +60,7 @@ MIN_Q_PA: float = 10.0  # below this q (wind off, or barely on) no coefficients:
 
 class DaqSetup(BaseModel):
     """The day's DAQ and load cell setup (<day>/daq.json). Defaults are placeholders to fill in on the day."""
-    device: str = Field("Dev1", description="TODO: the USB-6251's name in NI MAX")
+    device: str = Field("Dev1", description="the USB-6212's name in NI MAX (Dev1, serial 32501644, 8 Dec 2026)")
     bridges: list[str] = Field([f"ai{k}" for k in range(N_BRIDGES)],
                                description="TODO: the input each load cell output is on, in its own order "
                                            "Fx, Fy, Fz, Mx, My, Mz")

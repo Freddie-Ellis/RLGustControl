@@ -84,7 +84,20 @@ _LABELS: dict[str, str] = {
     "C_L": "<i>C</i><sub>L</sub>", "C_D": "<i>C</i><sub>D</sub>", "C_Y": "<i>C</i><sub>Y</sub>",
     "C_l": "<i>C</i><sub>l</sub>", "C_m": "<i>C</i><sub>m</sub>", "C_n": "<i>C</i><sub>n</sub>",
     "late_ms": "tick late [ms]",
+    "deg_moved": "<i>δ</i> [°]",
 }
+
+
+SURFACE_NAMES: dict[str, str] = {"wingtip": "wingtip", "le_flap": "LE flap", "obte_flap": "OB TE flap",
+                                 "ibte_flap": "IB TE flap", "upr_splitter_flap": "upper splitter",
+                                 "lwr_splitter_flap": "lower splitter"}
+
+
+def surface_name(surface: str) -> str:
+    """A surface as a report names it: "obte_flap_l" -> "OB TE flap left"."""
+    side = {"_l": " left", "_r": " right"}.get(surface[-2:], "")
+    base = surface[:-2] if side else surface
+    return SURFACE_NAMES.get(base, base.replace("_", " ")) + side
 
 
 def label(column: str) -> str:

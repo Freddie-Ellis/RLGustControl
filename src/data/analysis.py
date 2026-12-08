@@ -8,7 +8,9 @@
     daq      the load cell's raw volts at the DAQ's full rate (1 kHz)
 
 Every table has a `run` column; the time sources also t_run, seconds from the run's start (the natural x). The
-per-surface columns are named by surface (cmd_00 -> cmd_wingtip_r; also target_ and deg_), and a surface stuck
+`deg_moved` and `surface_moved` (with_moved) give each row's one deflected surface and its angle: every
+single-surface sweep on one x axis, for control authority (the Analysis tab groups by surface_moved).
+The per-surface columns are named by surface (cmd_00 -> cmd_wingtip_r; also target_ and deg_), and a surface stuck
 that day (<day>/stuck_surfaces.json, postpro.apply_stuck) reads as the angle it held.
 
 `contour_grid` puts scattered points (x, y, z: a coefficient against alpha and a deflection, say) on a grid for a 2D
@@ -39,6 +41,8 @@ POST_FILE: str = "loads_tick.parquet"  # a run's post-processed loads (in data/<
 CONTOUR_CELLS: int = 80  # contour_grid: cells along each axis
 CONTOUR_MAX_POINTS: int = 3000  # ... more than this are averaged in bins first (memory: cells^2 x points)
 CONTOUR_REACH: float = 0.08  # ... a cell is filled only if a point is within this share of each axis's span
+MOVED_DEG: float = 0.5  # with_moved: a surface deflected by more than this counts as moved
+NEUTRAL, SEVERAL = "neutral", "several"  # with_moved's surface_moved when none or more than one moved
 NAME_CHARS: int = 42  # a run's test name in the run lists, cut to this
 GAP_S: float = 0.25  # a line over time breaks where consecutive points are further apart than this (a real gap)
 
@@ -50,12 +54,31 @@ def load(paths: DayPaths, source: str, runs: list[str], steady_only: bool = Fals
         file = paths.data_dir / STEADY_FILE
         if not file.is_file():
             return pl.DataFrame()
-        return _named(pl.read_parquet(file).filter(pl.col("run").is_in(runs)))
+        return _named(with_moved(pl.read_parquet(file).filter(pl.col("run").is_in(runs)), "deg"))
     frames = [_run_rows(paths, source, run, steady_only) for run in runs]
     frames = [f for f in frames if f.height]
     if not frames:
         return pl.DataFrame()
-    return _named(apply_stuck(pl.concat(frames, how="diagonal_relaxed"), read_stuck(paths)))
+    return _named(with_moved(apply_stuck(pl.concat(frames, how="diagonal_relaxed"), read_stuck(paths)), "cmd"))
+
+
+def with_moved(frame: pl.DataFrame, prefix: str) -> pl.DataFrame:
+    """Two columns for control authority: `surface_moved`, the one surface deflected in the row (its `prefix`_kk
+    column: deg_ for the steady holds' set angles, cmd_ for the ticks' commands) and `deg_moved`, its angle.
+    No surface deflected: "neutral" at 0 (every surface's sweep goes through it); more than one: "several", null."""
+    names = CONFIG.rig.surface_names
+    columns = [f"{prefix}_{k:02d}" for k in range(len(names)) if f"{prefix}_{k:02d}" in frame.columns]
+    if not columns:
+        return frame
+    moved = [pl.col(c).abs() > MOVED_DEG for c in columns]
+    count = pl.sum_horizontal(moved)
+    which = pl.coalesce([pl.when(m).then(pl.lit(names[int(c[-2:])])) for m, c in zip(moved, columns, strict=True)])
+    angle = pl.coalesce([pl.when(m).then(pl.col(c)) for m, c in zip(moved, columns, strict=True)])
+    return frame.with_columns(
+        surface_moved=pl.when(count == 0).then(pl.lit(NEUTRAL)).when(count == 1).then(which)
+        .otherwise(pl.lit(SEVERAL)),
+        deg_moved=pl.when(count == 0).then(0.0).when(count == 1).then(angle).otherwise(None).cast(pl.Float64),
+    )
 
 
 def _named(frame: pl.DataFrame) -> pl.DataFrame:

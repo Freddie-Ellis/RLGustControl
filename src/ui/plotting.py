@@ -1,5 +1,7 @@
 """Small pyqtgraph helpers shared by the tabs."""
 
+from typing import Any
+
 import numpy as np
 import pyqtgraph as pg
 from qtpy.QtCore import Qt
@@ -8,9 +10,24 @@ from torch import Tensor
 
 pg.setConfigOptions(antialias=True)
 
+_view_click = pg.ViewBox.mouseClickEvent
+
+
+def _double_click_fits(view: pg.ViewBox, ev: Any) -> None:
+    """Every plot in the UI: a left double-click fits it to its data again (auto-range on, past any zoom or pan)."""
+    if ev.double() and ev.button() == Qt.MouseButton.LeftButton:
+        ev.accept()
+        view.enableAutoRange()
+        return
+    _view_click(view, ev)
+
+
+pg.ViewBox.mouseClickEvent = _double_click_fits  # every tab imports this module: one place for the whole UI
+
 
 class ScrollingPlots(pg.GraphicsLayoutWidget):
-    """Plots on a page that scrolls (in a QScrollArea): the mouse wheel scrolls the page, never zooms a plot.
+    """Plots on a page that scrolls (in a QScrollArea): the mouse wheel scrolls the page; Ctrl + wheel zooms the plot
+    under the cursor (if its mouse is enabled), drag pans it, double-click fits it again.
     With `middle_pan`, a middle-button drag across a plot pans the time (x) axis: plots x-linked to it follow, and so
     does anything listening to its range (Run Check's band)."""
 
@@ -20,7 +37,11 @@ class ScrollingPlots(pg.GraphicsLayoutWidget):
         self._pan: tuple[pg.ViewBox, float] | None = None  # the plot being dragged, the cursor's last x in its data
 
     def wheelEvent(self, ev: QWheelEvent | None) -> None:
-        if ev is not None:
+        if ev is None:
+            return
+        if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            super().wheelEvent(ev)  # zoom the plot under the cursor
+        else:
             ev.ignore()  # passed up to the scroll area
 
     def _view_x(self, ev: QMouseEvent) -> tuple[pg.ViewBox, float] | None:

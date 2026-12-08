@@ -1,7 +1,8 @@
 """Run Check's Taps page: every tap of one recorded run against time, one small plot each.
 
 Tap n is the tap numbered n on the model (odd left, even right), two to a row so each right tap sits beside its left
-mirror twin (1 | 2, 3 | 4, ...): wide plots, ROW_PX tall, on a page that scrolls (the wheel scrolls; it never zooms). Each plot is the tap's per-tick pressure (100 Hz, the tick stream's tap_nn) against
+mirror twin (1 | 2, 3 | 4, ...): wide plots, ROW_PX tall, on a page that scrolls (the wheel scrolls; Ctrl + wheel
+zooms a plot, drag pans it, double-click fits it again). Each plot is the tap's per-tick pressure (100 Hz, the tick stream's tap_nn) against
 time from the run's start; its title names where the tap is and its sensor channel. A tap that read off-scale in the
 run (broken or unplugged sensor) is drawn grey and says so. The time range follows Run Check's whole-run band; the y
 axes fit each tap, or share one fixed range (the box at the top).
@@ -74,8 +75,8 @@ class RunTapsView(QWidget):
         for i in range(CONFIG.rig.n_taps):
             row, col = divmod(i, COLUMNS)
             plot = self.graphics.addPlot(row=row, col=col)
-            plot.setMenuEnabled(False)
-            plot.setMouseEnabled(x=False, y=False)  # the time range is the whole-run band's
+            # Ctrl + wheel zooms (the wheel alone scrolls the page), drag pans, double-click fits again; the time
+            # range follows the whole-run band again when it moves
             plot.hideButtons()
             plot.getAxis("left").setWidth(34)
             plot.getAxis("left").enableAutoSIPrefix(False)

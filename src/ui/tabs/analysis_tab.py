@@ -45,6 +45,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from src.config import CONFIG
 from src.data import analysis
 from src.hw.tunnel.day import DayPaths
 from src.ui import report_style
@@ -54,9 +55,11 @@ from src.ui.report_style import DARK, LIGHT, Theme
 LOAD_MS = 300  # the runs are loaded once the ticking has stopped this long
 DEFAULT_PLOTS: list[tuple[str, list[str]]] = [(analysis.TIME, ["alpha"]), (analysis.TIME, ["C_L", "C_D", "C_m"])]
 STYLES = ("auto", "lines", "points")
-GROUPS = ("auto", "each run apart", "runs together")  # auto: apart over time, together against anything else
+GROUPS = ("auto", "each run apart", "runs together", "by surface moved")  # auto: apart over time, else together
+BY_SURFACE = GROUPS[3]  # one series per surface_moved (analysis.with_moved): x = deg_moved for control authority
 CONTOUR_MAP = pg.colormap.get("viridis")
 MUTED = "color: grey"
+POPUP_MARGIN_PX = 8  # the settings popup keeps this far from the screen's edge
 REMEMBER_MS = 1000  # the view is remembered once it has stopped changing this long
 SETTINGS = ("RLGustControl", "analysis")  # where the view is remembered between starts (this computer only)
 VIEWS_DIR = "analysis_views"  # in the day folder: views saved by name (Save view...)
@@ -95,7 +98,7 @@ class ColumnList(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("filter columns")
         self.list = QListWidget()
-        self.list.setMinimumHeight(260)
+        self.list.setMinimumHeight(120)  # shrinks, and scrolls, when the settings popup has little room
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.search)
@@ -201,7 +204,9 @@ class PlotPanel(QWidget):
         self.group = QComboBox()
         self.group.addItems(GROUPS)
         self.group.setToolTip("each run its own colour, or all the runs as one series per column (a polar of many "
-                              "runs). auto: apart over time, together against anything else")
+                              "runs), or one series per surface moved (x = deg_moved: every single-surface sweep "
+                              "on one axis, left and right of a pair in one colour, left dashed). auto: apart over "
+                              "time, together against anything else")
         self.y = PickColumn(ys[0] if kind == "contour" and ys else "")
         self.z = PickColumn(ys[1] if kind == "contour" and len(ys) > 1 else "")
         self.points = QCheckBox("show the points")
@@ -237,9 +242,22 @@ class PlotPanel(QWidget):
         self.points.toggled.connect(lambda _: self.changed.emit())
 
     def _show_popup(self, button: QToolButton) -> None:
+        """Under the button, right-aligned to it; above it if there is more room there; never off the screen (the
+        column list shrinks, and scrolls, to fit)."""
+        self.popup.setMaximumHeight(16_777_215)
         self.popup.adjustSize()
-        corner = button.mapToGlobal(QPoint(button.width(), button.height()))
-        self.popup.move(corner - QPoint(self.popup.width(), 0))
+        screen = (button.screen() or self.screen()).availableGeometry()
+        top_left = button.mapToGlobal(QPoint(0, 0))
+        below = screen.bottom() - (top_left.y() + button.height()) - POPUP_MARGIN_PX
+        above = top_left.y() - screen.top() - POPUP_MARGIN_PX
+        room = below if below >= self.popup.height() or below >= above else above
+        height = min(self.popup.height(), room)
+        self.popup.setMaximumHeight(height)
+        self.popup.resize(self.popup.width(), height)
+        x = min(max(top_left.x() + button.width() - self.popup.width(), screen.left()),
+                screen.right() - self.popup.width())
+        y = top_left.y() + button.height() if room == below else top_left.y() - height
+        self.popup.move(QPoint(x, y))
         self.popup.show()
 
     def set_columns(self, columns: list[str]) -> None:
@@ -281,6 +299,7 @@ class PlotPanel(QWidget):
     def draw(self, frame: pl.DataFrame) -> None:
         self.plot.clear()
         self.legend.clear()
+        self.legend.setColumnCount(1)
         report_style.style_plot(self.plot, self.plot_widget, self.legend, self.theme)
         if self.colour_bar is not None:
             self.plot.layout.removeItem(self.colour_bar)
@@ -307,6 +326,9 @@ class PlotPanel(QWidget):
         self.plot.setLabel("bottom", report_style.label(x), **style)
         self.plot.setLabel("left", report_style.axis_label(ys), **style)
         group = self.group.currentText()
+        if group == BY_SURFACE and "surface_moved" in frame.columns:
+            self._draw_by_surface(frame, x, ys, points)
+            return
         apart = group == "each run apart" or (group == "auto" and over_time)
         runs = frame["run"].unique(maintain_order=True).to_list()
         sets = [(run, frame.filter(pl.col("run") == run)) for run in runs] if apart else [("", frame)]
@@ -326,6 +348,42 @@ class PlotPanel(QWidget):
                                    symbolPen=None, symbolBrush=pen.color(), name=name)
                 else:
                     self.plot.plot(xs, values, pen=pen, connect=joined, name=name)
+
+    def _draw_by_surface(self, frame: pl.DataFrame, x: str, ys: list[str], points: bool) -> None:
+        """One series per surface moved (and per y): a left/right pair in one colour, the left dashed (lines) or
+        hollow (points). Each surface's series includes its runs' neutral holds (its sweep goes through them); all the
+        neutral holds also show as grey points; holds with several surfaces moved are left out."""
+        names = CONFIG.rig.surface_names
+        pairs = list(dict.fromkeys(n.removesuffix("_r").removesuffix("_l") for n in names))
+        neutral_colour = (120, 120, 120) if self.theme.light else (160, 160, 160)
+        present = set(frame["surface_moved"].unique().to_list())
+        neutral = frame.filter(pl.col("surface_moved") == analysis.NEUTRAL)
+        self.legend.setColumnCount(2)
+        for y in ys:
+            for surface in (s for s in names if s in present):
+                rows = frame.filter(pl.col("surface_moved") == surface)
+                rows = pl.concat([rows, neutral.filter(pl.col("run").is_in(rows["run"].unique().implode()))],
+                                 how="diagonal_relaxed").sort(x)
+                xs, values, joined = analysis.xy(rows, x, y)
+                if not len(xs):
+                    continue
+                left = surface.endswith("_l")
+                pen = report_style.pen(self.theme, pairs.index(surface[:-2]) + ys.index(y) * len(pairs))
+                name = report_style.surface_name(surface)
+                name = name if len(ys) == 1 else f"{name}, {report_style.label(y)}"
+                if points:
+                    self.plot.plot(xs, values, pen=None, symbol="o", symbolSize=7 if self.theme.light else 6,
+                                   symbolPen=pg.mkPen(pen.color(), width=1.5),
+                                   symbolBrush=None if left else pen.color(), name=name)
+                else:
+                    if left:
+                        pen.setStyle(Qt.PenStyle.DashLine)
+                    self.plot.plot(xs, values, pen=pen, symbol="o", symbolSize=5, symbolPen=None,
+                                   symbolBrush=pen.color(), name=name)
+            xs, values, _ = analysis.xy(neutral, x, y)
+            if len(xs):
+                self.plot.plot(xs, values, pen=None, symbol="o", symbolSize=6, symbolPen=None,
+                               symbolBrush=neutral_colour, name="neutral" if ys.index(y) == 0 else None)
 
     def _draw_contour(self, frame: pl.DataFrame, x: str) -> None:
         y, z = self.y.currentText(), self.z.currentText()
@@ -539,6 +597,8 @@ class AnalysisTab(QWidget):
         for panel in self.panels:
             panel.set_columns(columns)
         self._draw_all()
+        for panel in self.panels:  # new data (runs ticked or unticked, another source): fit it, past any zoom
+            panel.plot.enableAutoRange()
         self._remember_timer.start()
 
     def _theme(self) -> Theme:

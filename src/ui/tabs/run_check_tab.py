@@ -176,7 +176,8 @@ class RunCheckTab(QWidget):
             plot.setLabel("left", title)
             plot.getAxis("left").enableAutoSIPrefix(False)  # no "(x0.001)" over the label of a small trace
             plot.showGrid(x=True, y=True, alpha=0.3)
-            plot.setMouseEnabled(x=False, y=False)  # no wheel zoom on a scrolling page; y always fits the data
+            # on a scrolling page: Ctrl + wheel zooms (the wheel alone scrolls), drag pans, double-click fits again;
+            # zooming or panning time moves the band above
             plot.hideButtons()
             corner_legend(plot)
             # Draw about one point per pixel, not every sample: drawing long curves holds Python's lock, and the

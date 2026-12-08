@@ -34,6 +34,7 @@ DOT_SIZE = 10
 BROKEN_BRUSH = pg.mkBrush("k")  # a tap whose sensor reads off-scale: a black X edged white, larger than a dot
 BROKEN_PEN = pg.mkPen("w", width=1)
 BROKEN_SIZE = 16
+CP_RANGE = 1.5  # the colour range (+-) when showing Cp: the leading-edge vortex suction reaches about -1.5
 
 
 def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) -> pg.ImageItem:
@@ -47,7 +48,8 @@ def _mask_image(mask: np.ndarray, colour: tuple[int, int, int], rect: QRectF) ->
 
 class TapView(QWidget):
     def __init__(self, zero_taps: Callable[[], None] | None) -> None:
-        """zero_taps: what the Zero taps button does (None: no button, a view of recorded pressures)."""
+        """zero_taps: what the Zero taps button does (None: no button, a view of recorded pressures: Run Check, the
+        Analysis tab's wing plot)."""
         super().__init__()
         self.field: tap_field.TapField | None = None  # drawn once the day's tap map is set (set_map)
         self.tap_names: dict[int, str] = {}
@@ -56,6 +58,7 @@ class TapView(QWidget):
         self.dots: list[pg.ScatterPlotItem] = []
         self.bar: pg.ColorBarItem | None = None
         self.marked: list[list[bool] | None] = []  # each skin's working taps as drawn (symbols changed only on change)
+        self.unit = "Pa"  # the values shown: pressure [Pa], or Cp (set_cp)
 
         self.status = QLabel("choose the day folder: its workbook's Tap map says where each tap is")
         self.status.setWordWrap(True)
@@ -130,9 +133,35 @@ class TapView(QWidget):
             self.images.append(image)
             self.dots.append(dots)
             self.marked.append(None)
-        self.bar = pg.ColorBarItem(values=self._levels(), colorMap=COLORMAP, interactive=False, label="pressure [Pa]")
+        self.bar = pg.ColorBarItem(values=self._levels(), colorMap=COLORMAP, interactive=False, label=self._bar_label())
         self.bar.setImageItem(self.images)
         self.graphics.addItem(self.bar, row=0, col=1, rowspan=2)
+
+    def set_cp(self, cp: bool) -> None:
+        """Show pressure coefficients (p / q) instead of pressures: the colour range box and bar follow."""
+        if cp == (self.unit == "Cp"):
+            return
+        self.unit = "Cp" if cp else "Pa"
+        self.range_pa.blockSignals(True)
+        if cp:
+            self.range_pa.setRange(0.05, 20.0)
+            self.range_pa.setDecimals(2)
+            self.range_pa.setSingleStep(0.1)
+            self.range_pa.setSuffix("")
+            self.range_pa.setValue(CP_RANGE)
+        else:
+            self.range_pa.setRange(1.0, 10_000.0)
+            self.range_pa.setDecimals(0)
+            self.range_pa.setSingleStep(10.0)
+            self.range_pa.setSuffix(" Pa")
+            self.range_pa.setValue(tap_field.COLOUR_RANGE_PA)
+        self.range_pa.blockSignals(False)
+        if self.bar is not None:
+            self.bar.getAxis("left").setLabel(self._bar_label())  # where ColorBarItem puts a vertical bar's label
+        self._set_levels()
+
+    def _bar_label(self) -> str:
+        return "<i>C</i><sub>p</sub>" if self.unit == "Cp" else "pressure [Pa]"
 
     def _levels(self) -> tuple[float, float]:
         return -self.range_pa.value(), self.range_pa.value()
@@ -146,7 +175,8 @@ class TapView(QWidget):
         """Each tap's hover text: which tap, where it is read, which side, its value now."""
         out = []
         for i in taps.tolist():
-            value = ("no data" if pa is None or working is None else f"{pa[i]:+.1f} Pa" if working[i]
+            shown = f"{pa[i]:+.3f}" if self.unit == "Cp" and pa is not None else                 f"{pa[i]:+.1f} Pa" if pa is not None else ""
+            value = ("no data" if pa is None or working is None else shown if working[i]
                      else "BROKEN: off-scale (unplugged), or marked broken in the Tap map")
             out.append(f"{self.tap_names[i]}\n{value}")
         return out

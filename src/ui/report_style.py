@@ -52,7 +52,7 @@ class Theme:
 DARK = Theme(light=False, background="#000000", foreground="#c8c8c8", grid_alpha=0.3, font_family="Segoe UI",
              font_pt=8, line_width=1.5, legend_brush=(0, 0, 0, 140))
 LIGHT = Theme(light=True, background="#ffffff", foreground="#000000", grid_alpha=0.15, font_family="Times New Roman",
-              font_pt=11, line_width=1.6, legend_brush=(255, 255, 255, 230))
+              font_pt=11, line_width=1.6, legend_brush=(255, 255, 255, 0))  # a report's legend: no box, no fill
 # Okabe & Ito (2008): blue, vermillion, bluish green, reddish purple, orange, sky blue, black
 OKABE_ITO = [(0, 114, 178), (213, 94, 0), (0, 158, 115), (204, 121, 167), (230, 159, 0), (86, 180, 233), (0, 0, 0)]
 DASHES = [Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine, Qt.PenStyle.DashDotLine]
@@ -134,7 +134,7 @@ def label_style(theme: Theme) -> dict[str, str]:
     return {"color": theme.foreground, "font-family": theme.font_family, "font-size": f"{theme.font_pt + 1}pt"}
 
 
-def style_plot(plot: pg.PlotItem, widget: pg.PlotWidget, legend: pg.LegendItem, theme: Theme) -> None:
+def style_plot(plot: pg.PlotItem, widget: pg.GraphicsView, legend: pg.LegendItem, theme: Theme) -> None:
     """Background, axes, grid, fonts and legend in the theme (before drawing: the legend takes its colours as
     entries are added)."""
     widget.setBackground(theme.background)
@@ -153,7 +153,7 @@ def style_plot(plot: pg.PlotItem, widget: pg.PlotWidget, legend: pg.LegendItem, 
         axis.setStyle(showValues=False, tickLength=-6)
         axis.setPen(pg.mkPen(theme.foreground, width=1))
     legend.setBrush(pg.mkBrush(*theme.legend_brush))
-    legend.setPen(pg.mkPen(theme.foreground, width=0.5) if theme.light else None)
+    legend.setPen(None)  # no border: just the entries
     legend.setLabelTextColor(theme.foreground)
     legend.setLabelTextSize(f"{theme.font_pt}pt")
 
@@ -166,7 +166,7 @@ def style_colour_bar(bar: pg.ColorBarItem, theme: Theme) -> None:
     axis.setTickFont(QFont(theme.font_family, theme.font_pt))
 
 
-def _render(widget: pg.PlotWidget, device: QPaintDevice, theme: Theme) -> None:
+def _render(widget: pg.GraphicsView, device: QPaintDevice, theme: Theme) -> None:
     """Draw the plot widget onto `device` at 1:1 in its own pixels (axes, labels, legend, colour bar). Never through a
     scaled painter: pyqtgraph's axes undo the painter's scale for their text, so a scaled render misplaces it. In
     pyqtgraph's export mode, so the point markers are drawn as shapes (vector), not its cached bitmaps."""
@@ -186,7 +186,7 @@ def _render(widget: pg.PlotWidget, device: QPaintDevice, theme: Theme) -> None:
             item.setExportMode(False)
 
 
-def _image(widget: pg.PlotWidget, theme: Theme, width: int) -> QImage:
+def _image(widget: pg.GraphicsView, theme: Theme, width: int) -> QImage:
     """The plot `width` px wide, its shape kept: the vector PDF (export_pdf, in memory) rasterised, so the text, lines
     and markers all scale alike (a scaled render, or a recording played back scaled, misplaces pyqtgraph's axes)."""
     buffer = QBuffer()
@@ -204,11 +204,11 @@ def _image(widget: pg.PlotWidget, theme: Theme, width: int) -> QImage:
     return image
 
 
-def export_png(widget: pg.PlotWidget, path: Path, theme: Theme, width: int = EXPORT_WIDTH_PX) -> None:
+def export_png(widget: pg.GraphicsView, path: Path, theme: Theme, width: int = EXPORT_WIDTH_PX) -> None:
     _image(widget, theme, width).save(str(path))
 
 
-def export_svg(widget: pg.PlotWidget, path: Path, theme: Theme) -> None:
+def export_svg(widget: pg.GraphicsView, path: Path, theme: Theme) -> None:
     """Vector SVG through Qt's own writer (pyqtgraph's SVG exporter fails on point markers' paths)."""
     generator = QSvgGenerator()
     generator.setFileName(str(path))
@@ -219,7 +219,7 @@ def export_svg(widget: pg.PlotWidget, path: Path, theme: Theme) -> None:
     _render(widget, generator, theme)
 
 
-def _write_pdf(widget: pg.PlotWidget, target: str | QIODevice, theme: Theme, title: str) -> None:
+def _write_pdf(widget: pg.GraphicsView, target: str | QIODevice, theme: Theme, title: str) -> None:
     writer = QPdfWriter(target)
     writer.setResolution(SCREEN_DPI)
     points = 72 / SCREEN_DPI
@@ -229,11 +229,11 @@ def _write_pdf(widget: pg.PlotWidget, target: str | QIODevice, theme: Theme, tit
     _render(widget, writer, theme)
 
 
-def export_pdf(widget: pg.PlotWidget, path: Path, theme: Theme) -> None:
+def export_pdf(widget: pg.GraphicsView, path: Path, theme: Theme) -> None:
     """Vector PDF, the page the plot's own size and shape (for LaTeX's includegraphics); painted at 1:1 (the writer's
     resolution that of the screen), so nothing is scaled."""
     _write_pdf(widget, str(path), theme, path.stem)
 
 
-def copy_image(widget: pg.PlotWidget, theme: Theme, width: int = EXPORT_WIDTH_PX) -> None:
+def copy_image(widget: pg.GraphicsView, theme: Theme, width: int = EXPORT_WIDTH_PX) -> None:
     QGuiApplication.clipboard().setImage(_image(widget, theme, width))

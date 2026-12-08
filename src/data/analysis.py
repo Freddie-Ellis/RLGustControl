@@ -24,11 +24,20 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+from numpy.typing import NDArray
 
 from src.config import CONFIG
 from src.data.tunnel import meta, run_stream
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.plan import load_run_matrix
+from src.hw.tunnel.taps import (
+    ADC_FULL_SCALE,
+    OFF_SCALE_FRACTION,
+    TAP_COLUMNS,
+    VOLTS_PER_CODE,
+    TapZero,
+    day_tap_map,
+)
 from src.hw.tunnel.postpro import STEADY_FILE, TAPS_FILE, apply_stuck, read_flags, read_stuck
 
 SOURCES: dict[str, str] = {
@@ -106,6 +115,36 @@ def _run_rows(paths: DayPaths, source: str, run: str, steady_only: bool) -> pl.D
                 rows = rows.drop([c for c in fixed.columns if c != "t" and c in rows.columns]).join(fixed, on="t",
                                                                                                      how="left")
     return rows.with_columns(run=pl.lit(run), t_run=pl.col("t") - float(m["t_start"]))  # type: ignore[arg-type]
+
+
+# the column pickers' groups, in order: (name, test on the column name); a column goes in the first that matches
+COLUMN_GROUPS: list[tuple[str, re.Pattern[str]]] = [
+    ("Coefficients", re.compile(r"C_[A-Za-z]+")),
+    ("Loads", re.compile(r"(f[xyz]|m[xyz]|lift|drag)")),
+    ("Time and alpha", re.compile(r"(t_run|t|tick|alpha.*|segment|steady|late_ms|n)")),
+    ("Surface moved", re.compile(r"(deg_moved)")),
+    ("Tunnel and air", re.compile(r"(q|tunnel_.*|temp_c)")),
+    ("Surface commands", re.compile(r"cmd_.*")),
+    ("Surface targets and set angles", re.compile(r"(target|deg)_.*")),
+    ("Tap pressures", re.compile(r"tap_\d+")),
+    ("Load cell volts", re.compile(r"lc_\d")),
+]
+OTHER_GROUP = "Other"
+
+
+def column_group(column: str) -> str:
+    """The picker group a column goes in (COLUMN_GROUPS; OTHER_GROUP if none)."""
+    return next((name for name, test in COLUMN_GROUPS if test.fullmatch(column)), OTHER_GROUP)
+
+
+def grouped_columns(columns: list[str]) -> list[tuple[str, list[str]]]:
+    """The columns by picker group, in COLUMN_GROUPS order (then Other), each keeping the columns' order; empty
+    groups left out."""
+    order = [name for name, _ in COLUMN_GROUPS] + [OTHER_GROUP]
+    groups: dict[str, list[str]] = {name: [] for name in order}
+    for column in columns:
+        groups[column_group(column)].append(column)
+    return [(name, groups[name]) for name in order if groups[name]]
 
 
 def numeric_columns(frame: pl.DataFrame) -> list[str]:
@@ -194,3 +233,52 @@ def _bin_means(x: np.ndarray, y: np.ndarray, z: np.ndarray, bins: int) -> tuple[
     means = (pl.DataFrame({"cell": ix * bins + iy, "x": x, "y": y, "z": z})
              .group_by("cell").agg(pl.col("x", "y", "z").mean()))
     return means["x"].to_numpy(), means["y"].to_numpy(), means["z"].to_numpy()
+
+
+# ---- The wing plot: tap pressures on the planform, per steady hold -------------------------------------------------
+
+ALL_ROWS: str = "mean of every row loaded"  # wing plot: the mean over the whole table instead of one hold
+
+
+def holds(frame: pl.DataFrame) -> list[tuple[str, str, int]]:
+    """The steady holds in the table, in order, as (label, run, segment): one per row of the steady table; per run and
+    segment of the steady tick rows. The label: run, the hold's label, and its alpha."""
+    if frame.is_empty() or "segment" not in frame.columns:
+        return []
+    rows = frame if "steady" not in frame.columns else frame.filter(pl.col("steady"))
+    alpha = "alpha_model" if "alpha_model" in rows.columns else "alpha"
+    keys = (rows.group_by("run", "segment", maintain_order=True)
+            .agg(pl.col("label").first() if "label" in rows.columns else pl.lit("").alias("label"),
+                 pl.col(alpha).mean().alias("alpha")).drop_nulls("segment"))
+    return [(f"{r}  {label or ''}  (α {a:.1f}°)".replace("  (", " (") if a is not None else f"{r}  {label}", r, int(seg))
+            for r, seg, label, a in keys.select("run", "segment", "label", "alpha").iter_rows()]
+
+
+def working_taps(paths: DayPaths) -> NDArray[np.bool_]:
+    """Which taps give real pressures: not marked broken in the day's Tap map, and not off-scale at the day's wind-off
+    zero (an unplugged or broken sensor sits at the ADC's full scale)."""
+    tap_map = day_tap_map(paths)
+    ok = tap_map.marked_ok.copy()
+    zero = TapZero.load(paths.tap_zero_file)
+    if zero is not None:
+        full_scale_v = ADC_FULL_SCALE * VOLTS_PER_CODE
+        ok &= np.abs(np.asarray(zero.volts)[tap_map.index]) < OFF_SCALE_FRACTION * full_scale_v
+    return ok
+
+
+def tap_values(frame: pl.DataFrame, run: str | None, segment: int | None, cp: bool) -> NDArray[np.float64] | None:
+    """The 48 taps' mean pressure [Pa] (or Cp = p / q, row by row) over one hold (run, segment), or over every row if
+    run is None; None if there are no tap columns or no rows."""
+    if not all(c in frame.columns for c in TAP_COLUMNS):
+        return None
+    rows = frame if run is None else frame.filter(pl.col("run") == run, pl.col("segment") == segment)
+    if "steady" in rows.columns and run is not None:
+        rows = rows.filter(pl.col("steady"))
+    if rows.is_empty():
+        return None
+    taps = rows.select(pl.col(TAP_COLUMNS).cast(pl.Float64))
+    if cp:
+        if "q" not in rows.columns:
+            return None
+        taps = taps.with_columns(pl.all() / rows["q"].cast(pl.Float64).replace(0.0, None))
+    return taps.mean().to_numpy()[0].astype(np.float64)

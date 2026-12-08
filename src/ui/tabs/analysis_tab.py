@@ -22,10 +22,12 @@ import json
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 import polars as pl
 import pyqtgraph as pg
 from pydantic import BaseModel, ValidationError
 from qtpy.QtCore import QPoint, QSettings, Qt, QTimer, Signal
+from qtpy.QtGui import QFont, QStandardItem, QStandardItemModel
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -41,12 +43,16 @@ from qtpy.QtWidgets import (
     QPushButton,
     QSplitter,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from src.config import CONFIG
 from src.data import analysis
+from src.hw.tunnel.taps import day_tap_map
+from src.ui.tabs.tap_view import TapView
 from src.hw.tunnel.day import DayPaths
 from src.ui import report_style
 from src.ui.plotting import corner_legend
@@ -59,6 +65,7 @@ GROUPS = ("auto", "each run apart", "runs together", "by surface moved")  # auto
 BY_SURFACE = GROUPS[3]  # one series per surface_moved (analysis.with_moved): x = deg_moved for control authority
 CONTOUR_MAP = pg.colormap.get("viridis")
 MUTED = "color: grey"
+X_FIRST = ("Time and alpha", "Surface moved")  # the x picker's top groups: the usual x axes
 POPUP_MARGIN_PX = 8  # the settings popup keeps this far from the screen's edge
 REMEMBER_MS = 1000  # the view is remembered once it has stopped changing this long
 SETTINGS = ("RLGustControl", "analysis")  # where the view is remembered between starts (this computer only)
@@ -73,6 +80,9 @@ class PanelState(BaseModel):
     style: str = "auto"
     group: str = "auto"
     points: bool = True
+    row: int = -1  # which row of plots it is in (side by side in a row); -1: a row of its own
+    at: str = ""  # wing: the hold shown (its label), or analysis.ALL_ROWS
+    cp: bool = True  # wing: pressure coefficients (p / q), else pressures [Pa]
 
 
 class ViewState(BaseModel):
@@ -85,80 +95,145 @@ class ViewState(BaseModel):
     link_x: bool = True
     light: bool = False
     panels: list[PanelState] = [PanelState(x=x, ys=ys) for x, ys in DEFAULT_PLOTS]
-    heights: list[int] = []  # each plot's height [px] (the bars between them)
+    heights: list[int] = []  # each row's height [px] (the bars between the rows)
+    widths: list[list[int]] = []  # each row: each plot's width [px] (the bars between plots side by side)
 
 
 class ColumnList(QWidget):
-    """Tickable columns with a filter box; the ticks are kept by name across new column sets."""
+    """Tickable columns in folding groups (analysis.grouped_columns: coefficients, loads, time and alpha, tunnel,
+    surfaces, taps, ...), with a filter box; the ticks are kept by name across new column sets. A group with a ticked
+    column opens by itself; the filter opens every group with a match."""
     changed = Signal()
 
     def __init__(self, ticked: list[str]) -> None:
         super().__init__()
         self.ticked = list(ticked)
+        self.opened: set[str] = set()  # groups opened or closed by hand stay so across new column sets
+        self.closed: set[str] = set()
         self.search = QLineEdit()
         self.search.setPlaceholderText("filter columns")
-        self.list = QListWidget()
-        self.list.setMinimumHeight(120)  # shrinks, and scrolls, when the settings popup has little room
+        self.search.setClearButtonEnabled(True)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setMinimumHeight(120)  # shrinks, and scrolls, when the settings popup has little room
+        self.tree.setMinimumWidth(240)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.search)
-        layout.addWidget(self.list)
+        layout.addWidget(self.tree)
         self.search.textChanged.connect(self._filter)
-        self.list.itemChanged.connect(self._ticked)
+        self.tree.itemChanged.connect(self._ticked)
+        self.tree.itemExpanded.connect(lambda item: self._folded(item, True))
+        self.tree.itemCollapsed.connect(lambda item: self._folded(item, False))
+        self.tree.itemClicked.connect(self._clicked)
 
     def set_columns(self, columns: list[str]) -> None:
-        self.list.blockSignals(True)
-        self.list.clear()
-        for column in columns:
-            item = QListWidgetItem(column)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if column in self.ticked else Qt.CheckState.Unchecked)
-            self.list.addItem(item)
-        self.list.blockSignals(False)
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        bold = QFont()
+        bold.setBold(True)
+        for group, members in analysis.grouped_columns(columns):
+            head = QTreeWidgetItem([f"{group}  ({len(members)})"])
+            head.setData(0, Qt.ItemDataRole.UserRole, group)
+            head.setFont(0, bold)
+            head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.tree.addTopLevelItem(head)
+            for column in members:
+                item = QTreeWidgetItem([column])
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(0, Qt.CheckState.Checked if column in self.ticked else Qt.CheckState.Unchecked)
+                head.addChild(item)
+            used = any(c in self.ticked for c in members)
+            head.setExpanded(group in self.opened or (used and group not in self.closed))
+        self.tree.blockSignals(False)
         self._filter(self.search.text())
 
     def chosen(self, columns: list[str]) -> list[str]:
         return [c for c in self.ticked if c in columns]
 
-    def _ticked(self, item: QListWidgetItem) -> None:
-        name = item.text()
-        if item.checkState() == Qt.CheckState.Checked and name not in self.ticked:
+    def _ticked(self, item: QTreeWidgetItem, _: int) -> None:
+        if item.parent() is None:
+            return
+        name = item.text(0)
+        if item.checkState(0) == Qt.CheckState.Checked and name not in self.ticked:
             self.ticked.append(name)
-        elif item.checkState() != Qt.CheckState.Checked and name in self.ticked:
+        elif item.checkState(0) != Qt.CheckState.Checked and name in self.ticked:
             self.ticked.remove(name)
         self.changed.emit()
 
+    def _clicked(self, item: QTreeWidgetItem, _: int) -> None:
+        """A click on a group's name opens or closes it; on a column's name ticks it (not only on its box)."""
+        if item.parent() is None:
+            item.setExpanded(not item.isExpanded())
+
+    def _folded(self, item: QTreeWidgetItem, opened: bool) -> None:
+        if self.search.text():  # the filter's opening is not the user's
+            return
+        group = str(item.data(0, Qt.ItemDataRole.UserRole))
+        (self.opened if opened else self.closed).add(group)
+        (self.closed if opened else self.opened).discard(group)
+
     def _filter(self, text: str) -> None:
-        for k in range(self.list.count()):
-            item = self.list.item(k)
-            item.setHidden(bool(text) and text.lower() not in item.text().lower()
-                           and item.checkState() != Qt.CheckState.Checked)
+        text = text.lower()
+        self.tree.blockSignals(True)
+        for k in range(self.tree.topLevelItemCount()):
+            head = self.tree.topLevelItem(k)
+            shown = 0
+            for j in range(head.childCount()):
+                item = head.child(j)
+                hit = not text or text in item.text(0).lower() or item.checkState(0) == Qt.CheckState.Checked
+                item.setHidden(not hit)
+                shown += hit
+            head.setHidden(shown == 0)
+            if text:
+                head.setExpanded(True)
+            else:
+                group = str(head.data(0, Qt.ItemDataRole.UserRole))
+                used = any(head.child(j).checkState(0) == Qt.CheckState.Checked for j in range(head.childCount()))
+                head.setExpanded(group in self.opened or (used and group not in self.closed))
+        self.tree.blockSignals(False)
 
 
 class PickColumn(QComboBox):
-    """One column, kept by name across new column sets."""
+    """One column, kept by name across new column sets; the columns under their group names (not choosable)."""
 
-    def __init__(self, wanted: str) -> None:
+    def __init__(self, wanted: str, first: tuple[str, ...] = ()) -> None:
         super().__init__()
         self.wanted = wanted
+        self.first = first  # these groups at the top (an x axis: time and alpha, the surface moved)
         self.setMinimumWidth(180)
+        self.setMaxVisibleItems(30)
         self.activated.connect(lambda _: setattr(self, "wanted", self.currentText()))
 
     def set_columns(self, columns: list[str]) -> None:
         self.blockSignals(True)
         self.clear()
-        self.addItems(columns)
+        model = self.model()
+        assert isinstance(model, QStandardItemModel)
+        bold = QFont()
+        bold.setBold(True)
+        groups = analysis.grouped_columns(columns)
+        groups.sort(key=lambda g: self.first.index(g[0]) if g[0] in self.first else len(self.first))
+        for group, members in groups:
+            head = QStandardItem(group)
+            head.setFlags(Qt.ItemFlag.NoItemFlags)  # a heading: not choosable
+            head.setFont(bold)
+            model.appendRow(head)
+            for column in members:
+                model.appendRow(QStandardItem(column))
         if self.wanted in columns:
             self.setCurrentText(self.wanted)
         elif columns:
-            self.setCurrentIndex(0)
+            self.setCurrentText(columns[0])
         self.blockSignals(False)
 
 
 class PlotPanel(QWidget):
-    """One plot: a header line (what it shows, settings, close) over the plot."""
+    """One plot: a header line (what it shows, settings, a plot beside it, export, close) over the plot. A wing plot
+    (kind "wing") is the tap pressures on the planform (TapView) for one steady hold, picked in its header."""
     changed = Signal()
     removed = Signal(object)
+    beside = Signal(object, str)  # (this panel, kind): add a plot of that kind to its right
 
     def __init__(self, kind: str, x: str, ys: list[str]) -> None:
         super().__init__()
@@ -178,15 +253,39 @@ class PlotPanel(QWidget):
         menu.addAction("PNG, high resolution...", lambda: self.export("png"))
         menu.addAction("PDF, vector (LaTeX)...", lambda: self.export("pdf"))
         menu.addAction("SVG, vector (Word)...", lambda: self.export("svg"))
-        menu.addAction("Copy to clipboard", lambda: report_style.copy_image(self.plot_widget, self.theme))
+        menu.addAction("Copy to clipboard", lambda: report_style.copy_image(self.export_widget(), self.theme))
         export.setMenu(menu)
         close = QToolButton()
         close.setText("✕")
         close.setToolTip("remove this plot")
+        beside = QToolButton()
+        beside.setText("⊞ beside")
+        beside.setToolTip("add a plot to the right of this one, in the same row (drag the bar between them to resize)")
+        beside.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        beside_menu = QMenu(beside)
+        for label, what in (("Lines", "lines"), ("Contour", "contour"), ("Wing pressures", "wing")):
+            beside_menu.addAction(label, lambda what=what: self.beside.emit(self, what))
+        beside.setMenu(beside_menu)
         header = QHBoxLayout()
         header.setContentsMargins(4, 0, 4, 0)
         header.addWidget(self.summary, stretch=1)
+        # the wing plot's hold, picked here (it is what one looks through): back, the hold, forward
+        self.hold = QComboBox()
+        self.hold.setMinimumWidth(260)
+        self.hold.setToolTip("the steady hold whose tap pressures are shown (or the mean of every row loaded)")
+        back, forward = QToolButton(), QToolButton()
+        back.setText("◀")
+        forward.setText("▶")
+        back.setToolTip("the hold before")
+        forward.setToolTip("the hold after")
+        back.clicked.connect(lambda: self._step_hold(-1))
+        forward.clicked.connect(lambda: self._step_hold(1))
+        self.hold.activated.connect(lambda _: self._pick_hold())
+        if kind == "wing":
+            for widget in (back, self.hold, forward):
+                header.addWidget(widget)
         header.addWidget(settings)
+        header.addWidget(beside)
         header.addWidget(export)
         header.addWidget(close)
 
@@ -194,7 +293,7 @@ class PlotPanel(QWidget):
         self.popup = QFrame(self, Qt.WindowType.Popup)
         self.popup.setFrameShape(QFrame.Shape.StyledPanel)
         form = QFormLayout(self.popup)
-        self.x = PickColumn(x)
+        self.x = PickColumn(x, first=X_FIRST)
         self.x.setToolTip("time from the run's start, or any column (alpha for a polar)")
         form.addRow("x", self.x)
         self.ys = ColumnList(ys)
@@ -211,7 +310,13 @@ class PlotPanel(QWidget):
         self.z = PickColumn(ys[1] if kind == "contour" and len(ys) > 1 else "")
         self.points = QCheckBox("show the points")
         self.points.setChecked(True)
-        if kind == "lines":
+        self.value = QComboBox()
+        self.value.addItems(("Cp = p / q", "pressure [Pa]"))
+        self.value.setToolTip("pressure coefficients (p over the tunnel's q, row by row), or the pressures")
+        self.wanted_hold = ""
+        if kind == "wing":
+            form.addRow("show", self.value)
+        elif kind == "lines":
             form.addRow("y", self.ys)
             form.addRow("style", self.style)
             form.addRow("runs", self.group)
@@ -227,12 +332,14 @@ class PlotPanel(QWidget):
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.legend = corner_legend(self.plot)
         self.colour_bar: pg.ColorBarItem | None = None
+        self.wing: TapView | None = TapView(zero_taps=None) if kind == "wing" else None
+        self.working: NDArray[np.bool_] | None = None  # the wing's working taps (set_day)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addLayout(header)
-        layout.addWidget(self.plot_widget, stretch=1)
+        layout.addWidget(self.wing if self.wing is not None else self.plot_widget, stretch=1)
 
         settings.clicked.connect(lambda: self._show_popup(settings))
         close.clicked.connect(lambda: self.removed.emit(self))
@@ -240,6 +347,33 @@ class PlotPanel(QWidget):
             combo.activated.connect(lambda _: self.changed.emit())
         self.ys.changed.connect(self.changed.emit)
         self.points.toggled.connect(lambda _: self.changed.emit())
+        self.value.activated.connect(lambda _: self.changed.emit())
+
+    def set_day(self, paths: DayPaths) -> None:
+        """The day's tap map and working taps, for a wing plot (nothing for the others)."""
+        if self.wing is None:
+            return
+        try:
+            self.wing.set_map(day_tap_map(paths))
+            self.working = analysis.working_taps(paths)
+        except (OSError, ValueError, KeyError) as error:
+            self.wing.set_map(None, str(error))
+            self.working = None
+
+    def _step_hold(self, step: int) -> None:
+        index = self.hold.currentIndex() + step
+        if 0 <= index < self.hold.count():
+            self.hold.setCurrentIndex(index)
+            self._pick_hold()
+
+    def _pick_hold(self) -> None:
+        """The user picked a hold: kept by its label (across new data, and in the remembered view)."""
+        self.wanted_hold = self.hold.currentText()
+        self.changed.emit()
+
+    def export_widget(self) -> pg.GraphicsView:
+        """What Export draws: the plot, or the wing's skins and colour bar."""
+        return self.wing.graphics if self.wing is not None else self.plot_widget
 
     def _show_popup(self, button: QToolButton) -> None:
         """Under the button, right-aligned to it; above it if there is more room there; never off the screen (the
@@ -270,10 +404,11 @@ class PlotPanel(QWidget):
         self.theme = theme
         self.changed.emit()
 
-    def state(self) -> PanelState:
+    def state(self, row: int = -1) -> PanelState:
         ys = list(self.ys.ticked) if self.kind == "lines" else [self.y.wanted, self.z.wanted]
         return PanelState(kind=self.kind, x=self.x.wanted, ys=ys, style=self.style.currentText(),
-                          group=self.group.currentText(), points=self.points.isChecked())
+                          group=self.group.currentText(), points=self.points.isChecked(), row=row,
+                          at=self.wanted_hold, cp=self.value.currentIndex() == 0)
 
     @staticmethod
     def from_state(state: PanelState) -> "PlotPanel":
@@ -283,6 +418,8 @@ class PlotPanel(QWidget):
         if state.group in GROUPS:
             panel.group.setCurrentText(state.group)
         panel.points.setChecked(state.points)
+        panel.value.setCurrentIndex(0 if state.cp else 1)
+        panel.wanted_hold = state.at
         return panel
 
     def export(self, kind: str, path: Path | None = None) -> None:
@@ -294,9 +431,12 @@ class PlotPanel(QWidget):
                 return
             path = Path(text)
         {"png": report_style.export_png, "pdf": report_style.export_pdf,
-         "svg": report_style.export_svg}[kind](self.plot_widget, path, self.theme)
+         "svg": report_style.export_svg}[kind](self.export_widget(), path, self.theme)
 
     def draw(self, frame: pl.DataFrame) -> None:
+        if self.wing is not None:
+            self._draw_wing(frame)
+            return
         self.plot.clear()
         self.legend.clear()
         self.legend.setColumnCount(1)
@@ -348,6 +488,31 @@ class PlotPanel(QWidget):
                                    symbolPen=None, symbolBrush=pen.color(), name=name)
                 else:
                     self.plot.plot(xs, values, pen=pen, connect=joined, name=name)
+
+    def _draw_wing(self, frame: pl.DataFrame) -> None:
+        """The tap pressures of the hold picked in the header (or the mean of every row), on the planform."""
+        assert self.wing is not None
+        self.wing.graphics.setBackground(self.theme.background)
+        holds = analysis.holds(frame)
+        wanted = self.wanted_hold
+        self.hold.blockSignals(True)
+        self.hold.clear()
+        self.hold.addItems([analysis.ALL_ROWS, *(label for label, _, _ in holds)])
+        index = self.hold.findText(wanted)
+        self.hold.setCurrentIndex(index if index >= 0 else (1 if holds else 0))
+        self.hold.blockSignals(False)
+        cp = self.value.currentIndex() == 0
+        self.wing.set_cp(cp)
+        picked = self.hold.currentIndex() - 1
+        run, segment = (holds[picked][1], holds[picked][2]) if picked >= 0 else (None, None)
+        values = analysis.tap_values(frame, run, segment, cp) if not frame.is_empty() else None
+        if values is None or self.working is None:
+            self.summary.setText("wing pressures: tick some runs (Cp needs q: wind on)" if frame.is_empty() or cp
+                                 else "wing pressures: no tap pressures in these rows")
+            self.wing.show_pressures(None, None)
+            return
+        self.summary.setText(f"wing {'Cp' if cp else 'pressures'}: {self.hold.currentText()}")
+        self.wing.show_pressures(values, self.working & np.isfinite(values))
 
     def _draw_by_surface(self, frame: pl.DataFrame, x: str, ys: list[str], points: bool) -> None:
         """One series per surface moved (and per y): a left/right pair in one colour, the left dashed (lines) or
@@ -480,6 +645,10 @@ class AnalysisTab(QWidget):
         add_contour = QPushButton("+ Contour")
         add_contour.setToolTip("a 2D map of one column over two others (e.g. C_m over alpha and a flap)")
         add_contour.clicked.connect(lambda: self._add_panel("contour", "alpha_model", ["deg_le_flap_r", "C_m"]))
+        add_wing = QPushButton("+ Wing")
+        add_wing.setToolTip("the tap pressures (or Cp) on the planform, upper and lower skins, one steady hold at a "
+                            "time: step through the holds with the arrows in its header")
+        add_wing.clicked.connect(lambda: self._add_panel("wing", analysis.TIME, []))
         self.light = QCheckBox("Light (report)")
         self.light.setToolTip("white plots, serif text, colour-blind-safe colours: for figures in a report")
         self.light.toggled.connect(self._set_theme)
@@ -497,11 +666,12 @@ class AnalysisTab(QWidget):
         open_view = QPushButton("Open view...")
         open_view.setToolTip("open a saved setup")
         open_view.clicked.connect(self._open_view)
-        hint = QLabel("wheel: zoom   drag: pan   right-click: axes, log, export   A: fit")
+        hint = QLabel("wheel: zoom   drag: pan   double-click: fit   right-click: axes, log   drag the bars: resize")
         hint.setStyleSheet(MUTED)
         tools = QHBoxLayout()
         tools.addWidget(add)
         tools.addWidget(add_contour)
+        tools.addWidget(add_wing)
         tools.addWidget(self.link_x)
         tools.addWidget(self.light)
         tools.addWidget(export_all)
@@ -509,9 +679,10 @@ class AnalysisTab(QWidget):
         tools.addWidget(open_view)
         tools.addStretch(1)
         tools.addWidget(hint)
-        self.stack = QSplitter(Qt.Orientation.Vertical)
+        self.stack = QSplitter(Qt.Orientation.Vertical)  # rows of plots; each row a splitter of plots side by side
         self.stack.setChildrenCollapsible(False)
         self.stack.splitterMoved.connect(lambda *_: self._remember_timer.start())
+        self.rows: list[QSplitter] = []
         right = QWidget()
         main = QVBoxLayout(right)
         main.setContentsMargins(0, 0, 0, 0)
@@ -549,6 +720,8 @@ class AnalysisTab(QWidget):
             self.runs.addItem(item)
         self.runs.blockSignals(False)
         self._filter_runs(self.run_filter.text())
+        for panel in self.panels:
+            panel.set_day(self.paths)
         self._load()
 
     def _browse(self) -> None:
@@ -618,20 +791,50 @@ class AnalysisTab(QWidget):
                 panel.export(kind, Path(folder) / f"plot_{k}.{kind}")
         self.note.setText(f"{len(self.panels)} plot(s) saved to {folder}")
 
-    def _add_panel(self, kind: str, x: str, ys: list[str], state: PanelState | None = None) -> None:
+    def _new_row(self) -> QSplitter:
+        row = QSplitter(Qt.Orientation.Horizontal)
+        row.setChildrenCollapsible(False)
+        row.splitterMoved.connect(lambda *_: self._remember_timer.start())
+        self.stack.addWidget(row)
+        self.rows.append(row)
+        return row
+
+    def _add_panel(self, kind: str, x: str, ys: list[str], state: PanelState | None = None,
+                   beside: PlotPanel | None = None, row: QSplitter | None = None) -> None:
+        """A plot in a new row at the bottom; or in `row`; or to the right of `beside`, in its row."""
         panel = PlotPanel(kind, x, ys) if state is None else PlotPanel.from_state(state)
         panel.theme = self._theme()
         panel.changed.connect(lambda: self._draw(panel))
         panel.removed.connect(self._remove_panel)
+        panel.beside.connect(self._add_beside)
+        if beside is not None and isinstance(beside.parentWidget(), QSplitter):
+            row = beside.parentWidget()
+            assert isinstance(row, QSplitter)
+            row.insertWidget(row.indexOf(beside) + 1, panel)
+            sizes = row.sizes()  # the new plot shares the row evenly
+            row.setSizes([sum(sizes) // len(sizes)] * len(sizes))
+        else:
+            (row or self._new_row()).addWidget(panel)
         self.panels.append(panel)
-        self.stack.addWidget(panel)
+        panel.set_day(self.paths)
         panel.set_columns(analysis.numeric_columns(self.frame) if self.frame.width else [])
         self._draw(panel)
 
+    def _add_beside(self, panel: PlotPanel, kind: str) -> None:
+        defaults = {"lines": (analysis.TIME, []), "contour": ("alpha_model", ["deg_le_flap_r", "C_m"]),
+                    "wing": (analysis.TIME, [])}
+        x, ys = defaults[kind]
+        self._add_panel(kind, x, ys, beside=panel)
+
     def _remove_panel(self, panel: PlotPanel) -> None:
         self.panels.remove(panel)
+        row = panel.parentWidget()
         panel.setParent(None)
         panel.deleteLater()
+        if isinstance(row, QSplitter) and row in self.rows and row.count() == 0:  # its row is empty: gone too
+            self.rows.remove(row)
+            row.setParent(None)
+            row.deleteLater()
         self._link()
         self._remember_timer.start()
 
@@ -658,10 +861,12 @@ class AnalysisTab(QWidget):
     # ---- remembering and saving the view ---------------------------------------------------------------------------
 
     def state(self) -> ViewState:
+        panels = [widget.state(r) for r, row in enumerate(self.rows) for k in range(row.count())
+                  if isinstance(widget := row.widget(k), PlotPanel)]
         return ViewState(day=self.day.text(), source=str(self.source.currentData()),
                          steady_only=self.steady_only.isChecked(), run_filter=self.run_filter.text(),
                          runs=self._chosen(), link_x=self.link_x.isChecked(), light=self.light.isChecked(),
-                         panels=[p.state() for p in self.panels], heights=self.stack.sizes())
+                         panels=panels, heights=self.stack.sizes(), widths=[row.sizes() for row in self.rows])
 
     def restore(self, state: ViewState, light: bool = True) -> None:
         """Set the tab to a view: its day, source, runs and plots (and its light look, if `light`)."""
@@ -669,6 +874,10 @@ class AnalysisTab(QWidget):
             self.panels.remove(panel)
             panel.setParent(None)
             panel.deleteLater()
+        for row in self.rows:
+            row.setParent(None)
+            row.deleteLater()
+        self.rows = []
         for widget, on in ((self.steady_only, state.steady_only), (self.link_x, state.link_x)):
             widget.blockSignals(True)
             widget.setChecked(on)
@@ -684,11 +893,21 @@ class AnalysisTab(QWidget):
             self.light.blockSignals(True)
             self.light.setChecked(state.light)
             self.light.blockSignals(False)
-        for panel_state in state.panels:
-            self._add_panel(panel_state.kind, panel_state.x, panel_state.ys, panel_state)
+        last_row = None
+        for panel_state in state.panels:  # side by side where they shared a row (a view from before rows: one each)
+            same = panel_state.row >= 0 and last_row is not None and panel_state.row == last_row and self.rows
+            self._add_panel(panel_state.kind, panel_state.x, panel_state.ys, panel_state,
+                            row=self.rows[-1] if same else None)
+            last_row = panel_state.row
         self.refresh(state.runs)
-        if len(state.heights) == len(self.panels):
-            QTimer.singleShot(0, lambda: self.stack.setSizes(state.heights))  # once laid out
+
+        def sizes() -> None:  # once laid out
+            if len(state.heights) == len(self.rows):
+                self.stack.setSizes(state.heights)
+            for row, widths in zip(self.rows, state.widths, strict=False):
+                if len(widths) == row.count():
+                    row.setSizes(widths)
+        QTimer.singleShot(0, sizes)
 
     @staticmethod
     def remembered() -> ViewState:

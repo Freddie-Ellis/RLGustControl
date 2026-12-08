@@ -63,6 +63,7 @@ from src.data.tunnel import (
     tap_means,
     tap_median,
 )
+from src.data import analysis
 from src.data.tunnel_check import RunCheck, check_run
 from src.hw.tunnel.day import DayPaths
 from src.hw.tunnel.taps import TAP_COLUMNS, day_tap_map
@@ -120,7 +121,7 @@ class RunCheckTab(QWidget):
         self.day = QLineEdit(str(self.paths.root))
         self.day.editingFinished.connect(self.refresh)
         self.run_box = QComboBox()
-        self.run_box.currentTextChanged.connect(self._show)
+        self.run_box.currentIndexChanged.connect(lambda _: self._show(self._current()))
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh)
         top = QHBoxLayout()
@@ -251,19 +252,26 @@ class RunCheckTab(QWidget):
             self.taps_view.set_labels(("(no tap map in the day workbook)",) * len(TAP_COLUMNS))
             self.pressures.set_map(None, str(error))
             self._map_source = None
-        current = self.run_box.currentText()
+        current = self._current()
         runs = self.paths.recorded_runs()
         self.run_box.blockSignals(True)
         self.run_box.clear()
-        self.run_box.addItems([WHOLE_DAY, *runs])
-        self.run_box.blockSignals(False)
+        self.run_box.addItem(WHOLE_DAY, WHOLE_DAY)
+        for run in runs:  # shown with what it was (the plan's test); the item's data is the run ID
+            self.run_box.addItem(analysis.run_title(self.paths, run), run)
         if current == WHOLE_DAY or current in runs:
-            self.run_box.setCurrentText(current)
+            self.run_box.setCurrentIndex(self.run_box.findData(current))
         elif runs:
-            self.run_box.setCurrentText(max(runs, key=lambda r: (self.paths.run_dir(r) / "meta.json").stat().st_mtime))
-        shown = self.run_box.currentText()
+            newest = max(runs, key=lambda r: (self.paths.run_dir(r) / "meta.json").stat().st_mtime)
+            self.run_box.setCurrentIndex(self.run_box.findData(newest))
+        self.run_box.blockSignals(False)
+        shown = self._current()
         if shown == WHOLE_DAY or not runs or self._version(shown) != self._shown:
             self._show(shown)
+
+    def _current(self) -> str:
+        """The run (or WHOLE_DAY) the Look at box is on."""
+        return str(self.run_box.currentData() or "")
 
     def _version(self, run: str) -> tuple[str, Path, float]:
         return run, self.paths.root, (self.paths.run_dir(run) / "meta.json").stat().st_mtime

@@ -17,6 +17,8 @@ away from the data).
 """
 
 import re
+from functools import cache
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -24,6 +26,7 @@ import polars as pl
 from src.config import CONFIG
 from src.data.tunnel import meta, run_stream
 from src.hw.tunnel.day import DayPaths
+from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.postpro import STEADY_FILE, TAPS_FILE, apply_stuck, read_flags, read_stuck
 
 SOURCES: dict[str, str] = {
@@ -36,6 +39,7 @@ POST_FILE: str = "loads_tick.parquet"  # a run's post-processed loads (in data/<
 CONTOUR_CELLS: int = 80  # contour_grid: cells along each axis
 CONTOUR_MAX_POINTS: int = 3000  # ... more than this are averaged in bins first (memory: cells^2 x points)
 CONTOUR_REACH: float = 0.08  # ... a cell is filled only if a point is within this share of each axis's span
+NAME_CHARS: int = 42  # a run's test name in the run lists, cut to this
 GAP_S: float = 0.25  # a line over time breaks where consecutive points are further apart than this (a real gap)
 
 
@@ -102,14 +106,41 @@ def xy(frame: pl.DataFrame, x: str, y: str) -> tuple[np.ndarray, np.ndarray, np.
     return xs, ys, joined.astype(np.int32)
 
 
+@cache
+def _plan_tests(plan_file: Path, _modified: float) -> dict[str, str]:
+    """plan ID -> its test, shortened for a list: the planned speed left out unless the test is about speed (8 Dec
+    2026 ran at 10 m/s, not the planned 20: the tunnel log has the real speed), a trailing surface index dropped,
+    and cut to NAME_CHARS."""
+    plan = load_run_matrix(plan_file)
+    names = {}
+    for plan_id, test in zip(plan["plan_id"].to_list(), plan["test"].to_list(), strict=True):
+        text = re.sub(r"\s*\(\d+\)$", "", str(test or "").strip())  # "sweep, le_flap_r (2)": the index goes
+        if "speed" not in text.lower():  # a speed test keeps its speed: that is what it varied
+            text = re.sub(r"\s*\d+(\.\d+)?\s*m/s,?", "", text).strip(" ,")
+        names[str(plan_id)] = text if len(text) <= NAME_CHARS else text[:NAME_CHARS - 1].rstrip() + "…"
+    return names
+
+
+def run_title(paths: DayPaths, run: str) -> str:
+    """A run's ID and what it was, from the day's plan: "B18  Clean polar 10 deg" (the ID alone if the plan lacks it)."""
+    try:
+        tests = _plan_tests(paths.plan_file, paths.plan_file.stat().st_mtime)
+    except (OSError, ValueError, KeyError):
+        tests = {}
+    plan_id = str(meta(paths, run).get("plan_id") or re.sub(r"_r\d+$", "", run))
+    name = tests.get(plan_id, "")
+    return f"{run}  {name}" if name else run
+
+
 def run_label(paths: DayPaths, run: str) -> str:
-    """A run for the run list: its ID, status, length, and its flags from the day's Log (run_flags.json)."""
+    """A run for the run list: its ID, what it was, status, length, and its flags from the day's Log
+    (run_flags.json)."""
     m = meta(paths, run)
     t0, t1 = m.get("t_start"), m.get("t_end")
     length = "" if t1 is None or t0 is None else f", {float(t1) - float(t0):.0f} s"  # type: ignore[arg-type]
     flag = read_flags(paths).runs.get(run)
     marks = "" if flag is None else ("  ✗ " if flag.exclude else "  ⚑ ") + ", ".join(flag.flags)
-    return f"{run}  ({m.get('status')}{length}){marks}"
+    return f"{run_title(paths, run)}  ({m.get('status')}{length}){marks}"
 
 
 def contour_grid(x: np.ndarray, y: np.ndarray, z: np.ndarray, cells: int = CONTOUR_CELLS,

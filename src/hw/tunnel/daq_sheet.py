@@ -78,7 +78,8 @@ LOAD_CELL = {
         "device": "NI USB-6212 'Dev1' (serial 32501644; 16-bit, 400 kS/s aggregate, 8 differential / 16 single-ended AI; "
                   "USB bus-powered)",
         "channel": f"AI{k} differential (AI{k}+ / AI{k + 8} as AI{k}-), gauge SG{k} (<day>/daq.json bridges). "
-                   "TODO: 8 Dec 2026 AI5 (SG5) read the same as the unconnected AI6/AI7: check its wiring",
+                   "8 Dec 2026: AI5 (SG5) read like the unconnected AI6/AI7 at bring-up, but worked in every "
+                   "recorded run (it follows the weight through the tare sweeps like the other gauges)",
         "resolution": "16-bit",
         "sample rate": "1000 per input (daq.json rate_hz), hardware-timed",
         "saved at": "every sample, raw volts (daq/*.parquet lc_0..lc_5); per tick: their means, the tared loads in "

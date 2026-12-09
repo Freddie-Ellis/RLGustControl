@@ -54,9 +54,20 @@ N_BRIDGES: int = 6
 BRIDGE_COLUMNS: list[str] = [f"lc_{k}" for k in range(N_BRIDGES)]  # raw volts of each output, the load cell's order
 LOAD_COLUMNS: list[str] = ["fx", "fy", "fz", "mx", "my", "mz"]  # model axes, moments about the load cell's centre
 FREESTREAM_COLUMNS: list[str] = ["lift", "drag"]  # [N], across and along the freestream: no q needed
+# the untared forces (the weight and the gauges' offsets in) in the tunnel's axes: x along the wind (downstream),
+# y right, z up (`tunnel_forces`): post-processing only (recompute)
+TUNNEL_FORCE_COLUMNS: list[str] = ["fx_tunnel", "fy_tunnel", "fz_tunnel"]
+
+
+def tunnel_forces(loads: NDArray[np.float64], alpha_deg: NDArray[np.float64]) -> NDArray[np.float64]:
+    """The forces of `loads` (n, 6, model axes) in the tunnel's axes (n, 3): x along the freestream (as drag), y as the
+    model's (it never yaws), z up (as lift)."""
+    lift_drag = freestream(loads, alpha_deg)
+    return np.column_stack([lift_drag[:, 1], loads[:, 1], lift_drag[:, 0]])
 COEFFICIENT_COLUMNS: list[str] = ["C_L", "C_D", "C_Y", "C_l", "C_m", "C_n"]  # as src/cfd/solve_report.py defines them
 ABORT_FRACTION: float = 0.8  # the Safety tab: abort above 80 % of the load cell's rating on any axis
 MIN_Q_PA: float = 10.0  # below this q (wind off, or barely on) no coefficients: noise over nothing. 10 keeps 5 m/s (B1, ~15 Pa)
+WEIGHT_MIN_SPAN_DEG: float = 10.0  # a wind-off sweep this wide or more gives the weight (weight_from_tare)
 
 
 class DaqSetup(BaseModel):
@@ -240,22 +251,46 @@ def setup_summary(setup: DaqSetup, tare: Tare | None) -> dict[str, object]:
 
 
 
+def weight_from_tare(tare: Tare, setup: DaqSetup) -> float | None:
+    """The model's weight [N] from a wind-off alpha sweep (a tare run), or None if it spans too little alpha.
+
+    The gauges' offsets are unknown (the load cell was never read unloaded), so one wind-off reading is the weight plus
+    them. Pitching the model turns its weight in the load cell's axes and leaves the offsets alone: between alphas
+    a0 and a the force moves by |F(a) - F(a0)| = 2 W sin(|a - a0| / 2) (any axis order or sign), fitted for W by least
+    squares. 8 Dec 2026: 20.3 N (A2_r5) and 20.2 N (E3), each to under 0.1 N rms."""
+    alpha = np.asarray(tare.alpha_deg, dtype=np.float64)
+    loads = LoadCell(setup, None).loads(np.asarray(tare.volts, dtype=np.float64), alpha)
+    if loads is None or len(alpha) < 3 or float(np.ptp(alpha)) < WEIGHT_MIN_SPAN_DEG:
+        return None
+    first = int(np.argmin(np.abs(alpha)))
+    chord = 2 * np.sin(np.radians(np.abs(alpha - alpha[first])) / 2)
+    moved = np.linalg.norm(loads[:, :3] - loads[first, :3], axis=1)
+    return float(chord @ moved / (chord @ chord))
+
+
 def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Literal["tick", "daq"] = "tick",
-              setup: DaqSetup | None = None, tare: Tare | None = None, log: pl.DataFrame | None = None) -> Path:
+              setup: DaqSetup | None = None, tare: Tare | None = None, log: pl.DataFrame | None = None,
+              wind_off: bool = False) -> Path:
     """A run's loads, lift, drag and coefficients again, from its recorded volts and alpha: at q_pa (None: the tunnel
     log's q if `log` is given (src/data/tunnel_log.py; its columns are added too), else the q it recorded, per row),
     with `setup` and `tare` (None: the ones its meta.json says it used; failing that the day's current ones). From the
     tick stream (100 Hz) or the daq stream (the DAQ's full rate; alpha and the recorded q from the tick it falls in).
+    The tare takes off the model's weight and the gauges' offsets: what is left is aerodynamic (fx .. mz, lift, drag,
+    the coefficients). Every run also gets the untared forces resolved to the tunnel's axes, weight and offsets in
+    (fx_tunnel, fy_tunnel, fz_tunnel: tunnel_forces). `wind_off`: no tare (there is nothing aerodynamic to leave): fx .. mz as the
+    load cell reads them, and no lift, drag or coefficients.
     Written to data/<run>/loads_<stream>.parquet with a .json of what it used; returns the parquet's path."""
     m = meta(paths, run)
     recorded = m.get("loadcell") or {}
     assert isinstance(recorded, dict)
     if setup is None:
         setup = DaqSetup.model_validate(recorded["setup"]) if recorded.get("setup") else load_setup(paths)
-    if tare is None:
+    if wind_off:
+        tare = None
+    elif tare is None:
         tare = Tare.model_validate(recorded["tare"]) if recorded.get("tare") else load_tare(paths)
     cell = LoadCell(setup, tare)
-    if cell.ready:
+    if not setup.calibrated or (cell.ready and not wind_off):
         raise ValueError(f"{run}: {cell.ready}")
     tick = run_stream(paths, run, "tick").select("t", "alpha", "alpha_target", "q", *BRIDGE_COLUMNS).collect().sort("t")
     if stream == "tick":
@@ -277,13 +312,17 @@ def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Lite
                              q=pl.lit(q_pa, pl.Float64) if q_pa is not None else pl.col("q").cast(pl.Float64))
     alpha = data["alpha_model"].fill_null(np.nan).to_numpy()
     q = data["q"].fill_null(np.nan).to_numpy()
-    loads = cell.loads(data.select(BRIDGE_COLUMNS).to_numpy().astype(np.float64), alpha)
-    assert loads is not None
+    volts = data.select(BRIDGE_COLUMNS).to_numpy().astype(np.float64)
+    raw = LoadCell(setup, None).loads(volts, alpha)
+    assert raw is not None
+    tared = np.full_like(raw, np.nan) if wind_off else cell.loads(volts, alpha)
+    assert tared is not None
     out = pl.DataFrame({
         "t": data["t"], "alpha_model": data["alpha_model"], "q": data["q"],
-        **{c: loads[:, k] for k, c in enumerate(LOAD_COLUMNS)},
-        **{c: v for c, v in zip(FREESTREAM_COLUMNS, freestream(loads, alpha).T)},
-        **{c: v for c, v in zip(COEFFICIENT_COLUMNS, coefficients(loads, q, alpha).T)},
+        **{c: (raw if wind_off else tared)[:, k] for k, c in enumerate(LOAD_COLUMNS)},
+        **{c: v for c, v in zip(FREESTREAM_COLUMNS, freestream(tared, alpha).T)},
+        **{c: v for c, v in zip(COEFFICIENT_COLUMNS, coefficients(tared, q, alpha).T)},
+        **{c: v for c, v in zip(TUNNEL_FORCE_COLUMNS, tunnel_forces(raw, alpha).T)},
     }).fill_nan(None)
     if log is not None:
         out = out.hstack(data.select(TUNNEL_COLUMNS))
@@ -292,7 +331,7 @@ def recompute(paths: DayPaths, run: str, q_pa: float | None = None, stream: Lite
     source = q_pa if q_pa is not None else ("the tunnel log" if log is not None else "as recorded")
     atomic_write_text(path.with_suffix(".json"), json.dumps({
         "time": datetime.now().isoformat(timespec="seconds"), "stream": stream,
-        "q_pa": source, **setup_summary(setup, tare)}, indent=1))
+        "q_pa": source, "wind_off": wind_off, **setup_summary(setup, tare)}, indent=1))
     return path
 
 

@@ -120,7 +120,8 @@ def _run_rows(paths: DayPaths, source: str, run: str, steady_only: bool) -> pl.D
 # the column pickers' groups, in order: (name, test on the column name); a column goes in the first that matches
 COLUMN_GROUPS: list[tuple[str, re.Pattern[str]]] = [
     ("Coefficients", re.compile(r"C_[A-Za-z]+")),
-    ("Loads", re.compile(r"(f[xyz]|m[xyz]|lift|drag)")),
+    ("Loads", re.compile(r"(f[xyz]|m[xyz]|lift|drag|weight_n)")),
+    ("Forces in tunnel axes, untared", re.compile(r"f[xyz]_tunnel")),
     ("Time and alpha", re.compile(r"(t_run|t|tick|alpha.*|segment|steady|late_ms|n)")),
     ("Surface moved", re.compile(r"(deg_moved)")),
     ("Tunnel and air", re.compile(r"(q|tunnel_.*|temp_c)")),

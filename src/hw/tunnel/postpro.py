@@ -9,6 +9,12 @@ then loadcell.recompute writes data/<run>/loads_tick.parquet (+ .json: the tare 
 steady holds go into data/steady_coefficients.parquet (one row per hold: its targets (alpha, each surface's deflection),
 the measured alpha, q, the tunnel's speed and air, the loads and coefficients, and the tare used). The recordings themselves are never changed.
 
+Wind-off runs (no tare run in the plan: A1, the tares A2.., E3) are not tared: they are the tare, with nothing
+aerodynamic in them. Their fx .. mz are the load cell's reading (weight and gauge offsets in), with no lift, drag or
+coefficients, and tare WIND_OFF in the steady table. Every run, wind on or off, also has the untared forces resolved
+to the tunnel's axes (fx_tunnel along the wind, fy_tunnel, fz_tunnel up). An alpha sweep among them also gives the model's weight (weight_n, loadcell.weight_from_tare: 8 Dec 2026, 20.2 N). A
+single wind-off reading cannot: untared it is the weight plus the gauges' unknown offsets.
+
     python -m src.hw.tunnel.postpro --day runs/windtunnel/08-12-2026 [--skip-tare A2] [--add-tare E3] [--run B18 D3]
 
 Tap pressures (`recompute_taps`): every run's 48 tap pressures again from its raw ADC codes (the taps stream), per
@@ -49,11 +55,14 @@ from src.hw.tunnel.loadcell import (
     COEFFICIENT_COLUMNS,
     FREESTREAM_COLUMNS,
     LOAD_COLUMNS,
+    DaqSetup,
     Tare,
     load_setup,
+    TUNNEL_FORCE_COLUMNS,
     recompute,
     tare_at_time,
     tare_of_run,
+    weight_from_tare,
 )
 from src.hw.tunnel.plan import load_run_matrix
 from src.hw.tunnel.taps import RAW_COLUMNS, TAP_COLUMNS, TapCalibration, TapZero, day_tap_map
@@ -63,8 +72,9 @@ STEADY_FILE: str = "steady_coefficients.parquet"  # in <day>/data
 TAPS_FILE: str = "taps_tick.parquet"  # a run's recomputed tap pressures, in data/<run>/
 # each hold's targets, from its segments.parquet: the alpha set and every surface's deflection [deg] (deg_00 ..)
 TARGET_COLUMNS: list[str] = ["mode", "alpha_deg", *[f"deg_{k:02d}" for k in range(CONFIG.rig.n_surfaces)]]
+WIND_OFF: str = "none (wind off)"  # a wind-off run's tare column: untared, it is a tare itself
 STEADY_COLUMNS: list[str] = ["alpha_model", "q", *TUNNEL_COLUMNS, *LOAD_COLUMNS, *FREESTREAM_COLUMNS,
-                             *COEFFICIENT_COLUMNS]
+                             *COEFFICIENT_COLUMNS, *TUNNEL_FORCE_COLUMNS]
 
 
 class StuckSurfaces(BaseModel):
@@ -191,10 +201,18 @@ def steady_rows(paths: DayPaths, run: str, loads: pl.DataFrame, tare: str, taps:
     return apply_stuck(pl.concat(rows, how="diagonal_relaxed"), read_stuck(paths)) if rows else pl.DataFrame()
 
 
+def sweep_weight(paths: DayPaths, run: str, setup: DaqSetup) -> float | None:
+    """The model's weight [N] from a wind-off run that sweeps alpha (weight_from_tare); None for any other run."""
+    try:
+        return weight_from_tare(tare_of_run(paths, run), setup)
+    except ValueError:  # no holds with the load cell's volts
+        return None
+
+
 def postprocess(paths: DayPaths, runs: list[str] | None = None, skip_tares: set[str] | None = None,
                 add_tares: set[str] | None = None) -> pl.DataFrame:
-    """Recompute every run's taps (recompute_taps), and every wind-on run's loads (or `runs`') with the log's q and the
-    time-blended tare; writes and returns the
+    """Recompute every run's taps (recompute_taps) and every run's loads (or `runs`') with the log's q and the
+    time-blended tare (wind-off runs: untared, plus weight_n from a sweep); writes and returns the
     steady table. Prints what each run used, or why it was left out."""
     log = read_day_log(paths.root)
     if log is None:
@@ -212,25 +230,31 @@ def postprocess(paths: DayPaths, runs: list[str] | None = None, skip_tares: set[
             print(f"{run}: taps left out ({error})")
             taps_path = None
         tare_id = tare_of.get(str(m.get("plan_id")))
-        if not tare_id:
-            print(f"{run}: left out (wind-off in the plan: no tare run)")
-            continue
-        if tare_id not in tares:
-            tares[tare_id] = day_tares(paths, tare_id, skip_tares or set(), add_tares or set())
-        if not tares[tare_id]:
-            print(f"{run}: left out (no complete attempt of its tare run {tare_id})")
-            continue
-        tare = tare_at_time(tares[tare_id], run_middle(m))
+        wind_off = not tare_id
+        tare: Tare | None = None
+        if not wind_off:
+            if tare_id not in tares:
+                tares[tare_id] = day_tares(paths, tare_id, skip_tares or set(), add_tares or set())
+            if not tares[tare_id]:
+                print(f"{run}: left out (no complete attempt of its tare run {tare_id})")
+                continue
+            tare = tare_at_time(tares[tare_id], run_middle(m))
         try:
-            path = recompute(paths, run, setup=setup, tare=tare, log=log)
+            path = recompute(paths, run, setup=setup, tare=tare, log=log, wind_off=wind_off)
         except ValueError as error:
             print(f"{run}: left out ({error})")
             continue
         loads = pl.read_parquet(path)
-        covered = loads["tunnel_q_pa"].is_not_null().mean() or 0.0
-        print(f"{run}: tare {tare.run}; tunnel log covers {100 * covered:.0f} % of it")
         taps = pl.read_parquet(taps_path) if taps_path is not None else None
-        steady.append(steady_rows(paths, run, loads, tare.run, taps))
+        rows = steady_rows(paths, run, loads, WIND_OFF if tare is None else tare.run, taps)
+        if tare is None:
+            weight = sweep_weight(paths, run, setup)
+            print(f"{run}: wind off, untared" + ("" if weight is None else f"; weight {weight:.2f} N"))
+            rows = rows.with_columns(weight_n=pl.lit(weight, pl.Float64)) if rows.height else rows
+        else:
+            covered = loads["tunnel_q_pa"].is_not_null().mean() or 0.0
+            print(f"{run}: tare {tare.run}; tunnel log covers {100 * covered:.0f} % of it")
+        steady.append(rows)
     table = pl.concat([s for s in steady if s.height], how="diagonal_relaxed") if steady else pl.DataFrame()
     if table.height:
         flags = read_flags(paths).runs

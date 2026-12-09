@@ -1,0 +1,68 @@
+{
+  "confirm_file": "src/ml/taps/selections/Tap map.xlsx",
+  "original_layout": "/iridisfs/home/fe1g22/RLGustControl/src/ml/taps/selections/20261125-155004_C_L+C_m+C_l_actuators/taps.parquet",
+  "targets": [
+    "C_L",
+    "C_m",
+    "C_l"
+  ],
+  "known": [
+    "deflection_wingtip_r_deg",
+    "deflection_wingtip_l_deg",
+    "deflection_le_flap_r_deg",
+    "deflection_le_flap_l_deg",
+    "deflection_obte_flap_r_deg",
+    "deflection_obte_flap_l_deg",
+    "deflection_ibte_flap_r_deg",
+    "deflection_ibte_flap_l_deg",
+    "deflection_upr_splitter_flap_r_deg",
+    "deflection_upr_splitter_flap_l_deg",
+    "deflection_lwr_splitter_flap_r_deg",
+    "deflection_lwr_splitter_flap_l_deg"
+  ],
+  "n_runs": 153,
+  "cad_origin_ahead_of_cfd_m": 0.0197,
+  "left_out_not_on_fixed_wing": [],
+  "groups": {
+    "actuator": 18,
+    "LEV": 14,
+    "greedy": 16
+  },
+  "folds": 5,
+  "cross_validated_rms_error_over_std": {
+    "confirmed": {
+      "C_L": {
+        "after_actuator_18_taps": 0.170525966105355,
+        "after_LEV_32_taps": 0.11127570630866199,
+        "after_greedy_48_taps": 0.095549218230899
+      },
+      "C_m": {
+        "after_actuator_18_taps": 0.3616525697858546,
+        "after_LEV_32_taps": 0.3203746278096909,
+        "after_greedy_48_taps": 0.3129897664866907
+      },
+      "C_l": {
+        "after_actuator_18_taps": 0.32975510236148275,
+        "after_LEV_32_taps": 0.24055173324595153,
+        "after_greedy_48_taps": 0.2494941038481875
+      }
+    },
+    "original": {
+      "C_L": {
+        "after_LEV_20_taps": 0.26577509506883507,
+        "after_greedy_36_taps": 0.08680641658755965,
+        "after_actuator_48_taps": 0.09082355845271771
+      },
+      "C_m": {
+        "after_LEV_20_taps": 0.4207806636779968,
+        "after_greedy_36_taps": 0.24483918947403785,
+        "after_actuator_48_taps": 0.25294950503480973
+      },
+      "C_l": {
+        "after_LEV_20_taps": 0.4268708424604894,
+        "after_greedy_36_taps": 0.22898476436548504,
+        "after_actuator_48_taps": 0.25762851908714035
+      }
+    }
+  }
+}
